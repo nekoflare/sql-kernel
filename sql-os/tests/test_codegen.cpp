@@ -169,11 +169,13 @@ std::string build_hosted(const std::string& gen_path,
 }
 
 // Runs a hosted binary; returns its stdout with trailing newlines removed.
-// `in_value` seeds the hosted port-read hook (SQLOS_IN_VALUE); with
+// `in_value` seeds the hosted port-read hook (SQLOS_IN_VALUE); `keys`
+// pre-queues scancodes on the emulated PS/2 controller (SQLOS_KEYS); with
 // `show_headers` the driver installs the column-header callback too.
 std::string run_program(const std::string& name,
                         const std::string& in_value = "",
-                        bool show_headers = false) {
+                        bool show_headers = false,
+                        const std::string& keys = "") {
   const std::string prog = temp_dir() + "/" + name + ".prog";
   const std::string out = temp_dir() + "/" + name + ".out";
   std::string cmd;
@@ -182,6 +184,9 @@ std::string run_program(const std::string& name,
   }
   if (!in_value.empty()) {
     cmd += "SQLOS_IN_VALUE=" + shell_quote(in_value) + " ";
+  }
+  if (!keys.empty()) {
+    cmd += "SQLOS_KEYS=" + shell_quote(keys) + " ";
   }
   cmd += shell_quote(prog);
   (void)run_cmd(cmd + " > " + shell_quote(out), temp_dir() + "/" + name + ".run.log");
@@ -194,6 +199,27 @@ const char* kSchema =
     "CREATE TABLE users (id INT, name TEXT, age INT, active BOOL);"
     "CREATE TABLE orders (id INT, user_id INT, total REAL);"
     "CREATE TABLE nodes (id INT, parent INT, depth INT);";
+
+// The keyboard poll, byte-for-byte what the boot program runs: a bounded
+// worklist that steps the PS/2 controller — status port 0x64 (bit0 = a byte
+// waits, bit5 = a mouse byte, drained and discarded either way), data port
+// 0x60 — and prints every keyboard scancode it pulls. The n < 1000 bound
+// makes the wait finite: one row per try, so the 1024-row worklist cap is
+// never reached, with or without keys.
+const char* kKeyboardPoll =
+    "WITH RECURSIVE poll(n, ready, code) AS ("
+    "  SELECT 0, 0, 0"
+    "  UNION ALL"
+    "  SELECT n + 1,"
+    "         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)"
+    "                  & 33) = 1 THEN 1 ELSE 0 END,"
+    "         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)"
+    "                  & 1) = 1"
+    "              THEN (SELECT value FROM io_8_read WHERE port = 96)"
+    "              ELSE -1 END"
+    "  FROM poll"
+    "  WHERE n < 1000"
+    ") SELECT code AS keycode FROM poll WHERE ready = 1;";
 
 }  // namespace
 
@@ -250,10 +276,12 @@ const char* kSchema =
 // Full path: generate, build hosted, run, compare stdout (trailing newlines
 // stripped on both sides). `in_value` may be "" to leave the port-read hook
 // at its default. `show_headers` makes the driver install the column-header
-// callback, so each result set announces itself as "H col|col".
+// callback, so each result set announces itself as "H col|col". `keys`
+// pre-queues scancodes on the emulated PS/2 controller.
 void check_runs(const char* file, int line, const std::string& src,
                 const std::string& name, const std::string& expected,
-                const std::string& in_value, bool show_headers) {
+                const std::string& in_value, bool show_headers,
+                const std::string& keys = "") {
   const EmitOutcome o_ = emit_program(src);
   if (!o_.validated) {
     report_validation_failure(file, line, src, o_);
@@ -276,7 +304,7 @@ void check_runs(const char* file, int line, const std::string& src,
                               "hosted compile failed for " + name + ":\n" + log_);
     return;
   }
-  const std::string got_ = run_program(name, in_value, show_headers);
+  const std::string got_ = run_program(name, in_value, show_headers, keys);
   std::string want_ = expected;
   while (!want_.empty() && want_.back() == '\n') want_.pop_back();
   if (got_ != want_) {
@@ -292,6 +320,15 @@ void check_runs(const char* file, int line, const std::string& src,
     ++::testing::check_count();                                                \
     check_runs(__FILE__, __LINE__, (src), (name), (expected), (in_value),      \
                false);                                                         \
+  } while (0)
+
+// Like CHECK_RUNS, but the scancode stream in `keys` (comma-separated,
+// decimal or 0x-prefixed) is pre-queued on the emulated PS/2 controller.
+#define CHECK_RUNS_KEYS(src, name, expected, keys)                             \
+  do {                                                                         \
+    ++::testing::check_count();                                                \
+    check_runs(__FILE__, __LINE__, (src), (name), (expected), "", false,       \
+               (keys));                                                        \
   } while (0)
 
 // Full path expecting a trap: the hosted binary must die on SIGILL
@@ -538,6 +575,10 @@ TEST(compile_recursion) {
       "recursion");
 }
 
+// The keyboard poll compiles freestanding: its inline scalar-subquery IIFEs
+// per worklist row must be warning-free under -Werror like everything else.
+TEST(compile_keyboard) { CHECK_COMPILES(kKeyboardPoll, "keyboard"); }
+
 TEST(compile_scalar_subquery) {
   // The inline IIFE sink must be warning-free under freestanding -Werror.
   CHECK_COMPILES(
@@ -657,6 +698,34 @@ TEST(run_io_widths) {
       "UPDATE volatile_memory SET value = 7 WHERE address = 5 AND value = 9;"
       "SELECT value FROM volatile_memory WHERE address = 5;",
       "widths", "7\nOUT 98=4000000000 (x2)", "");
+}
+
+// --- PS/2 keyboard ---------------------------------------------------------
+//
+// The keyboard protocol lives entirely in SQL: kKeyboardPoll is a bounded
+// poll loop over io_8_read. The hosted controller pre-queues its scancode
+// stream from SQLOS_KEYS; the kernel polls the real i8042 the same way.
+
+TEST(run_keyboard_poll) {
+  CHECK_RUNS_KEYS(kKeyboardPoll, "kb_poll",
+                  "31\n159\n16\n144\n38\n166", "31,159,16,144,38,166");
+}
+
+// With nothing queued the poll still terminates on the n < 1000 bound and
+// prints no keycode row — the property the boot capture depends on.
+TEST(run_keyboard_empty) {
+  CHECK_RUNS(kKeyboardPoll, "kb_empty", "", "");
+}
+
+// The keyboard hook is scoped to the controller ports (0x60/0x64): while it
+// is active every other port keeps the preset-value behavior, and the
+// queued stream accepts 0x-prefixed scancodes too.
+TEST(run_keyboard_scoped) {
+  ++::testing::check_count();
+  check_runs(__FILE__, __LINE__,
+             std::string(kKeyboardPoll) +
+                 "SELECT port, value FROM io_8_read WHERE port = 97;",
+             "kb_scoped", "30\n158\n97|170", "0xAA", false, "0x1e,0x9e");
 }
 
 TEST(run_expr_arith) {

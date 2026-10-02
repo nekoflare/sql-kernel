@@ -678,6 +678,21 @@ TEST(recursive_no_subquery) {
                 "must not appear within a subquery");
 }
 
+// A scalar subquery in the term is fine as long as it does not reference
+// the CTE itself — that is how the keyboard poll reads the controller's
+// status and data ports while stepping the worklist.
+TEST(recursive_unrelated_subquery) {
+  CHECK_VALID(
+      "WITH RECURSIVE poll(n, ready) AS ("
+      "  SELECT 0, 0"
+      "  UNION ALL"
+      "  SELECT n + 1,"
+      "         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)"
+      "                  & 33) = 1 THEN 1 ELSE 0 END"
+      "  FROM poll WHERE n < 1000"
+      ") SELECT ready FROM poll WHERE ready = 1");
+}
+
 TEST(recursive_anchor_width) {
   CHECK_INVALID(std::string(kSchema) +
                     "WITH RECURSIVE walk(a, b) AS (SELECT 1 "

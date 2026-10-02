@@ -31,7 +31,12 @@ port `0xE9` (233), the QEMU/Bochs debug console.
    `INSERT INTO cr3_write`, then writes `77` through a virtual address
    and reads it back through `virt_memory` and through the data frame's
    word — no page-walking code exists in C++, the CPU does it
-8. writes one more byte straight to the port (`VALUES (233, 69)` → `E`)
+8. polls the PS/2 keyboard in pure SQL: a bounded `WITH RECURSIVE` loop
+   reads the controller's status port (100 = `0x64`: bit0 = a byte waits,
+   bit5 = a mouse byte — read and discarded either way) and pulls each
+   waiting scancode from the data port (96 = `0x60`), printing every
+   keycode it drains
+9. writes one more byte straight to the port (`VALUES (233, 69)` → `E`)
 
 `kernel/src/main.cpp` — `kmain()`:
 
@@ -92,12 +97,21 @@ make run-bios      # interactive BIOS boot (no OVMF download)
 ```
 
 For the port-0xE9 output, boot headless with QEMU's isa-debugcon device
-(it defaults to iobase 233 = 0xE9):
+(it defaults to iobase 233 = 0xE9) and the HMP monitor on stdin. The
+subshell waits for the program's first debugcon byte — proof that
+Limine's keyboard handling is long past — then queues three key taps,
+and keeps the monitor pipe open past `timeout` so the exit status stays
+124:
 
 ```sh
+rm -f e9.log
+( while [ ! -s e9.log ]; do :; done; \
+  printf 'sendkey s 1\n'; printf 'sendkey q 1\n'; printf 'sendkey l 1\n'; \
+  sleep 46 ) | \
 timeout 45 qemu-system-x86_64 -M q35 -m 2G -cdrom template-x86_64.iso \
     -boot d -display none -no-reboot \
-    -device isa-debugcon,chardev=e9 -chardev file,id=e9,path=e9.log
+    -device isa-debugcon,chardev=e9 -chardev file,id=e9,path=e9.log \
+    -monitor stdio
 cat e9.log
 ```
 
@@ -186,6 +200,14 @@ WELCOME TO SQL-OS VIA PORT E9
  value 
 -------
   63   
+ keycode 
+---------
+   31    
+   159   
+   16    
+   144   
+   38    
+   166   
 E
 ```
 
@@ -209,13 +231,25 @@ through `virt_memory` — the CPU walked the four entries SQL just wrote —
 and `84662395338752` is that byte seen from the frame's word
 (`77 << 40`, byte 5 of the little-endian qword); the registry now lists
 frames 258–261 as `pdpt`/`pd`/`pt`/`data` and bitmap byte 32 reads `63`
-(all six claims set). The trailing `E` is the standalone
+(all six claims set). Then the `keycode` table arrives: the poll loop
+steps the i8042 — six rows for the three taps the command injects, make
+and break scancodes in queue order (`s` = 31/159, `q` = 16/144,
+`l` = 38/166; scan-code set 1 adds 128 on release). The injection timing
+matters: anything pressed before the kernel runs is read back out of the
+controller by the BIOS interrupt handler (and a key during Limine's
+countdown diverts to its menu — which is why `limine.conf` sets
+`timeout: 0`), so the command waits for the program's first debugcon
+byte — handoff long past, nothing consumes keys anymore — to queue the
+taps; the poll is the last statement, a handful of milliseconds later.
+The `n < 1000` bound means a boot *without* injection prints the
+`keycode` header alone (2699 bytes instead of 2759) and still reaches
+`E`. The trailing `E` is the standalone
 `INSERT INTO io_8_write ... VALUES (233, 69)` at the end of
 `program.sql` (no newline after it). `boot_time`, `cr3`, the kernel's
 placement and the memory map's split points come from the boot itself, so
-they differ between runs; with this exact QEMU command the allocator and
-virtual-memory tables are stable. Bochs writes port 0xE9 to its log
-natively.
+they differ between runs; with this exact QEMU command the allocator,
+virtual-memory and keycode tables are stable. Bochs writes port 0xE9 to
+its log natively.
 
 ## Layout
 

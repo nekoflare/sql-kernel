@@ -3,9 +3,11 @@
 // (one line per row). With SQLOS_SHOW_HEADERS set, the column-header
 // callback is installed too and each result set announces itself as a
 // "H col|col" line before its rows. Port reads are preset from
-// SQLOS_IN_VALUE (decimal or 0x-prefixed); recorded port writes are
-// reported as a final "OUT <port>=<value> (x<count>)" line. The boot
-// tables are filled with a small fake boot environment (see below).
+// SQLOS_IN_VALUE (decimal or 0x-prefixed); SQLOS_KEYS (comma-separated
+// scancodes) instead feeds the emulated PS/2 controller queue; recorded
+// port writes are reported as a final "OUT <port>=<value> (x<count>)"
+// line. The boot tables are filled with a small fake boot environment
+// (see below).
 
 #include <cstdio>
 #include <cstdlib>
@@ -95,6 +97,33 @@ void fill_boot_tables() {
 int main() {
   if (const char* in = std::getenv("SQLOS_IN_VALUE")) {
     sqlos::g_hosted_in_value = std::strtoull(in, nullptr, 0);
+  }
+  if (const char* keys = std::getenv("SQLOS_KEYS")) {
+    // Comma-separated scancodes (decimal or 0x-prefixed) pre-queued on the
+    // emulated PS/2 controller; sets the keyboard hook active for the run.
+    sqlos::g_hosted_kb_active = true;
+    const char* p = keys;
+    while (*p != '\0') {
+      char* end = nullptr;
+      const unsigned long v = std::strtoul(p, &end, 0);
+      if (end == p || v > 0xffu) {
+        std::fprintf(stderr, "SQLOS_KEYS: bad scancode near \"%s\"\n", p);
+        return 2;
+      }
+      if (sqlos::g_hosted_kb_count >= SQLOS_KB_QUEUE) {
+        std::fprintf(stderr, "SQLOS_KEYS: more than %d scancodes\n",
+                     SQLOS_KB_QUEUE);
+        return 2;
+      }
+      sqlos::g_hosted_kb_keys[sqlos::g_hosted_kb_count++] =
+          static_cast<sqlos::u8>(v);
+      p = end;
+      if (*p == ',') ++p;
+      else if (*p != '\0') {
+        std::fprintf(stderr, "SQLOS_KEYS: expected comma near \"%s\"\n", p);
+        return 2;
+      }
+    }
   }
   fill_boot_tables();
   const bool show_headers = std::getenv("SQLOS_SHOW_HEADERS") != nullptr;

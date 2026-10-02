@@ -91,7 +91,7 @@ The test binary can also be run directly:
 
 ```sh
 ./build/sqlos_tests
-# OK: 124 tests, 278 checks
+# OK: 129 tests, 283 checks
 ```
 
 ## CLI
@@ -281,6 +281,56 @@ while the old frame keeps its byte. Refusals keep the surface small:
 `phys` has no `BETWEEN` form (its rows are words, a range has no
 stepping), so `WHERE address = <expr>` is all it accepts.
 
+## The PS/2 keyboard in pure SQL
+
+Same rule again: `inb` is the hardware-access layer (C++), the controller
+protocol is SQL. The i8042 hands scancodes out through two ports —
+status `0x64` (port 100: bit0 = a byte waits in the output buffer,
+bit5 = it is a mouse byte) and data `0x60` (port 96) — so reading the
+keyboard is an ordinary bounded poll over `io_8_read`:
+
+```sql
+WITH RECURSIVE poll(n, ready, code) AS (
+  SELECT 0, 0, 0
+  UNION ALL
+  SELECT n + 1,
+         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)
+                    & 33) = 1 THEN 1 ELSE 0 END,
+         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)
+                    & 1) = 1
+              THEN (SELECT value FROM io_8_read WHERE port = 96)
+              ELSE -1 END
+  FROM poll
+  WHERE n < 1000
+)
+SELECT code AS keycode FROM poll WHERE ready = 1;
+```
+
+Each worklist row is one try: cells are assigned left to right, so the
+`ready` status read happens first, and `CASE` renders as a lazy ternary —
+the data port is only read when a byte waits, in order, and one read pops
+exactly one scancode (a mouse byte lands in `code` while `ready` stays 0,
+so the filter drops it after the read has freed the buffer). The
+`n < 1000` bound is the whole safety story: one row per try keeps the
+worklist under the 1024-row cap, so boot never blocks on an absent key —
+zero queued keys prints nothing and the program marches on to its last
+statement. This is the poll the boot demo runs verbatim
+(`../limine-e9/kernel/src/sql/program.sql`).
+
+Hosted, the controller is emulated in the runtime: `SQLOS_KEYS`
+(comma-separated scancodes, decimal or `0x`-prefixed) pre-queues the
+stream and flips `g_hosted_kb_active`, which makes port 100 report
+buffer-full while bytes remain and port 96 pop the next one. The hook is
+opt-in and scoped to the two controller ports — ordinary port tests keep
+the preset-value behavior of `SQLOS_IN_VALUE`. The test contract:
+`run_keyboard_poll` drains a six-scancode queue in order,
+`run_keyboard_empty` proves the bound terminates with nothing queued,
+`run_keyboard_scoped` asserts the port scoping (and `0x`-hex parsing),
+`compile_keyboard` keeps the poll warning-free under freestanding
+`-Werror`, and `recursive_unrelated_subquery` pins the validation rule it
+leans on — a scalar subquery in the term is fine as long as it does not
+reference the CTE itself.
+
 ## The runtime
 
 Generated code includes exactly one header,
@@ -315,9 +365,14 @@ execute real `out` instructions to the QEMU/Bochs debug port 0xE9:
 
 ```sh
 make -C ../limine-e9 -j
+rm -f e9.log
+( while [ ! -s e9.log ]; do :; done; \
+  printf 'sendkey s 1\n'; printf 'sendkey q 1\n'; printf 'sendkey l 1\n'; \
+  sleep 46 ) | \
 timeout 45 qemu-system-x86_64 -M q35 -m 2G -cdrom ../limine-e9/template-x86_64.iso \
     -boot d -display none -no-reboot \
-    -device isa-debugcon,chardev=e9 -chardev file,id=e9,path=e9.log
+    -device isa-debugcon,chardev=e9 -chardev file,id=e9,path=e9.log \
+    -monitor stdio
 cat e9.log
 # WELCOME TO SQL-OS VIA PORT E9   <- staged in RAM, patched by UPDATE, streamed to 0xE9
 # address | value / a / ...       <- each result set prints centered, padded
@@ -329,8 +384,16 @@ cat e9.log
 # cr3 / slot 0 / 77 / 84662395338752 <- virtual memory in SQL: extend the
 #                                     live PML4 through phys, activate with
 #                                     cr3_write, read/write via virt_memory
+# keycode / 31 159 16 144 38 166   <- the PS/2 poll drained three injected
+#                                     taps: make and break scancodes
 # E                               <- final byte, no newline
 ```
+
+The monitor pipe waits for the program's first debugcon byte before
+queueing the key taps, so the scancodes reach the i8042 after all of
+Limine's keyboard handling is past and before the poll (the last
+statement) runs. Without the injection the `keycode` table prints
+header-only; `../limine-e9/README.md` explains the timing in detail.
 
 The generated translation unit is compiled with the kernel's freestanding
 flags except `-mno-sse`/`-mno-80387` (the value model has doubles, which the
@@ -362,10 +425,12 @@ See `../limine-e9/README.md` for details.
    and virtual memory (qword `phys` writes, `cr3_write` activation, one
    4-level mapping built from raw `phys` words and then read, written and
    read back through `virt_memory`, with unmapped/out-of-window accesses
-   `trap()`-covered via `CHECK_DIES`), and `run_virt_protocol` — the
+   `trap()`-covered via `CHECK_DIES`), `run_virt_protocol` — the
    whole protocol round trip: live root from `boot_info.cr3`, allocator
    frames, guarded slot link, then the PTE re-pointed at a sixth frame
-   and re-flushed.
+   and re-flushed — and the PS/2 keyboard poll (a queued six-scancode
+   stream drained and printed in order, bounded termination with nothing
+   queued, controller-port scoping of the hosted hook).
 
 `tests/test_validate.cpp` covers the validator (catalog, contracts, types,
 recursive-CTE structure, issue positions).
@@ -395,7 +460,7 @@ sql-os/
 
 ## Status
 
-Validator and codegen v1 are complete and tested (124 tests, 278 checks),
+Validator and codegen v1 are complete and tested (129 tests, 283 checks),
 and the whole pipeline boots: `../limine-e9/` compiles an SQL program into
 a Limine kernel that writes port 0xE9 on real (emulated) hardware — boot
 tables, the pure-SQL page allocator, and virtual memory (SQL writes the

@@ -221,8 +221,32 @@ inline u64 g_hosted_out_value = 0;
 inline u16 g_hosted_out_port = 0;
 inline u32 g_hosted_out_count = 0;
 
+// Hosted PS/2 keyboard: a queued scancode stream the driver loads from
+// SQLOS_KEYS. Opt-in through g_hosted_kb_active so ordinary port tests keep
+// the plain preset-value behavior. While active, port 0x64 (status) reports
+// output-buffer-full while bytes remain and port 0x60 (data) pops the next
+// scancode — exactly the controller protocol the SQL polls. Queue bytes are
+// consumed linearly from index 0; at most SQLOS_KB_QUEUE bytes.
+#ifndef SQLOS_KB_QUEUE
+#define SQLOS_KB_QUEUE 64
+#endif
+inline u8 g_hosted_kb_keys[SQLOS_KB_QUEUE] = {};
+inline u32 g_hosted_kb_head = 0;
+inline u32 g_hosted_kb_count = 0;
+inline bool g_hosted_kb_active = false;
+
 inline u8 inb(u16 port) {
   g_hosted_in_port = port;
+  if (g_hosted_kb_active) {
+    if (port == 0x64) return g_hosted_kb_count > 0 ? 1 : 0;
+    if (port == 0x60) {
+      if (g_hosted_kb_count == 0) return 0;
+      const u8 v = g_hosted_kb_keys[g_hosted_kb_head];
+      ++g_hosted_kb_head;
+      --g_hosted_kb_count;
+      return v;
+    }
+  }
   return (u8)g_hosted_in_value;
 }
 inline u16 inw(u16 port) {
