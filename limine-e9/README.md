@@ -68,6 +68,8 @@ its font.
 | `W` | a worker: computes, writes DONE, exits |
 | `X` | a crasher: computes, writes through a null pointer, is deleted |
 | `V` | a vandal: tries `cli`, is deleted |
+| `F` | a family: forks three times, eight processes write A to H and exit |
+| `B` | a fork bomb: takes every free line, and any that gets free |
 | `1`..`9` | kills the process on that line |
 
 What starts, ends and faults is logged to port 0xE9, with the process table

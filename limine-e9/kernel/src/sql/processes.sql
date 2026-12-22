@@ -6,8 +6,8 @@
 -- address space each, taken off the CPU by the timer whether they like it or
 -- not. No C++ knows that there are processes.
 --
--- Keys: H hare, T tortoise, C clock, W worker, X crasher, V vandal start one;
--- 1..9 kill the process on that line.
+-- Keys: H hare, T tortoise, C clock, W worker, X crasher, V vandal, F family,
+-- B bomb start one; 1..9 kill the process on that line.
 
 -- ---------------------------------------------------------------- tables ---
 
@@ -20,8 +20,9 @@ CREATE TABLE process (
 );
 CREATE TABLE current (pid INT);          -- whose registers the CPU has
 CREATE TABLE clock (tick INT, next_pid INT, next_request INT);
-CREATE TABLE request (id INT, program TEXT);         -- waiting to be started
-CREATE TABLE starting (pid INT, line INT, program TEXT);   -- at most one row
+-- Waiting to be started: a program, or with a parent a copy of that process.
+CREATE TABLE request (id INT, program TEXT, parent INT);
+CREATE TABLE starting (pid INT, line INT, program TEXT, parent INT);
 
 CREATE TABLE program (name TEXT, weight INT, scancode INT);
 CREATE TABLE code (program TEXT, i INT, word INT);
@@ -47,10 +48,11 @@ INSERT INTO line SELECT i, NULL FROM n WHERE i BETWEEN 1 AND 9;
 
 INSERT INTO program VALUES
   ('HARE', 4, 35), ('TORTOISE', 1, 20), ('CLOCK', 2, 46),
-  ('WORKER', 2, 17), ('CRASHER', 2, 45), ('VANDAL', 2, 47);
+  ('WORKER', 2, 17), ('CRASHER', 2, 45), ('VANDAL', 2, 47),
+  ('FAMILY', 2, 33), ('BOMB', 1, 48);
 
 -- Everything is started the same way, the first ones too.
-INSERT INTO request VALUES
+INSERT INTO request (id, program) VALUES
   (1, 'HARE'), (2, 'TORTOISE'), (3, 'CLOCK'), (4, 'WORKER'), (5, 'CRASHER');
 
 -- Memory: 256 frames from the first usable region above 1 MiB they fit in.
@@ -92,7 +94,13 @@ INSERT INTO code (program, i, word) VALUES
   ('WORKER', 8, 1889785610272), ('WORKER', 9, 11685383424),
   ('WORKER', 10, -3689348814741929779), ('CRASHER', 0, 5221701202743510856),
   ('CRASHER', 1, 2667475995580549631), ('CRASHER', 2, 4294967296),
-  ('CRASHER', 3, -3689348814741897493), ('VANDAL', 0, -3689348814738625542);
+  ('CRASHER', 3, -3689348814741897493), ('VANDAL', 0, -3689348814738625542),
+  ('FAMILY', 0, 4111381224241), ('FAMILY', 1, -9165669666628716544),
+  ('FAMILY', 2, 249317033074426184), ('FAMILY', 3, 5254141442900885320),
+  ('FAMILY', 4, -9131015389046056567), ('FAMILY', 5, -3891312311387619135),
+  ('FAMILY', 6, 124094186354899829), ('FAMILY', 7, 765813288075264),
+  ('FAMILY', 8, -3689348816016965632), ('BOMB', 0, -1476955277893827144),
+  ('BOMB', 1, -3689348814741910281);
 -- </code>
 
 -- <glyph>
@@ -126,7 +134,8 @@ INSERT INTO screen
 
 INSERT INTO decimal VALUES (0, 10000), (1, 1000), (2, 100), (3, 10), (4, 1);
 INSERT INTO color VALUES
-  ('READY', 8421504), ('RUNNING', 5308240), ('SLEEP', 4235519);
+  ('READY', 8421504), ('RUNNING', 5308240), ('SLEEP', 4235519),
+  ('FORKING', 16753920);
 
 -- Clear 320 lines, then the title.
 INSERT INTO phys (address, value)
@@ -196,7 +205,7 @@ CREATE TRIGGER keyboard AFTER INSERT ON interrupt WHEN NEW.vector = 33 BEGIN
   DELETE FROM scancode;
   INSERT INTO scancode SELECT value FROM io_8_read WHERE port = 96;
   INSERT INTO io_8_write (port, value) VALUES (32, 32);
-  INSERT INTO request
+  INSERT INTO request (id, program)
     SELECT c.next_request, p.name FROM clock c, program p
     WHERE p.scancode = (SELECT value FROM scancode)
       AND (SELECT count(*) FROM request) < 32;
@@ -227,6 +236,13 @@ CREATE TRIGGER syscall AFTER INSERT ON interrupt WHEN NEW.vector = 128 BEGIN
     WHERE pid = (SELECT pid FROM current) AND rax = 2;
   UPDATE process SET state = 'SLEEP', wake = rdi + (SELECT tick FROM clock)
     WHERE pid = (SELECT pid FROM current) AND rax = 4;
+  -- fork: the parent stands still until `start` has made the copy.
+  INSERT INTO request
+    SELECT c.next_request, p.name, p.pid FROM clock c, process p
+    WHERE p.pid = (SELECT pid FROM current) AND p.rax = 5;
+  UPDATE clock SET next_request = next_request + 1;
+  UPDATE process SET state = 'FORKING'
+    WHERE pid = (SELECT pid FROM current) AND rax = 5;
   UPDATE process SET rax = CASE rax WHEN 3 THEN pid ELSE 0 END
     WHERE pid = (SELECT pid FROM current);
 END;
@@ -253,18 +269,23 @@ WHEN (SELECT count(*) FROM process
     WHERE frame.pid = p.pid AND p.state IN ('EXITED', 'KILLED', 'CRASHED');
   UPDATE line SET pid = NULL FROM process p
     WHERE line.pid = p.pid AND p.state IN ('EXITED', 'KILLED', 'CRASHED');
+  UPDATE request SET id = NULL FROM process p
+    WHERE request.parent = p.pid
+      AND p.state IN ('EXITED', 'KILLED', 'CRASHED');
+  DELETE FROM request WHERE id IS NULL;
   DELETE FROM process WHERE state IN ('EXITED', 'KILLED', 'CRASHED');
 END;
 
 -- 7. Starts one of those asked for, when there is a line and memory for it.
---    Until then the request waits in its table.
+--    Until then the request waits in its table. A fork is the same, but that
+--    memory and registers are the parent's and not a program's.
 CREATE TRIGGER start AFTER INSERT ON interrupt
 WHEN (SELECT count(*) FROM request) > 0
  AND (SELECT count(*) FROM line WHERE pid IS NULL) > 0
  AND (SELECT count(*) FROM frame WHERE pid IS NULL) >= 6 BEGIN
   DELETE FROM starting;
   INSERT INTO starting
-    SELECT c.next_pid, l.i, r.program FROM clock c, line l, request r
+    SELECT c.next_pid, l.i, r.program, r.parent FROM clock c, line l, request r
     WHERE l.i = (SELECT min(i) FROM line WHERE pid IS NULL)
       AND r.id = (SELECT min(id) FROM request);
   DELETE FROM request WHERE id = (SELECT min(id) FROM request);
@@ -310,7 +331,15 @@ WHEN (SELECT count(*) FROM request) > 0
     SELECT f.address + c.i * 8, c.word
     FROM starting s
     JOIN frame f ON f.pid = s.pid AND f.part = 'code'
-    JOIN code c ON c.program = s.program;
+    JOIN code c ON c.program = s.program
+    WHERE s.parent IS NULL;
+  INSERT INTO phys (address, value)
+    SELECT child.address + n.i * 8, phys.value
+    FROM starting s
+    JOIN frame child ON child.pid = s.pid AND child.part IN ('code', 'stack')
+    JOIN frame parent ON parent.pid = s.parent AND parent.part = child.part
+    JOIN n ON n.i < 512
+    JOIN phys ON phys.address = parent.address + n.i * 8;
 
   -- cs 35 and ss 27 are ring 3's, rflags 514 has interrupts on.
   INSERT INTO process
@@ -322,8 +351,22 @@ WHEN (SELECT count(*) FROM request) > 0
            4194304, 35, 514, 4202496, 27, f.address
     FROM starting s
     JOIN program p ON p.name = s.program
+    JOIN frame f ON f.pid = s.pid AND f.part = 'pml4'
+    WHERE s.parent IS NULL;
+
+  -- fork() itself: 0 in the child's rax, the child's pid in the parent's.
+  INSERT INTO process
+    SELECT s.pid, p.name, 'READY', s.line, p.class, p.weight, p.vruntime,
+           0, 0, 0, 0,
+           0, p.rbx, p.rcx, p.rdx, p.rsi, p.rdi, p.rbp, p.r8, p.r9, p.r10,
+           p.r11, p.r12, p.r13, p.r14, p.r15, p.rip, p.cs, p.rflags, p.rsp,
+           p.ss, f.address
+    FROM starting s
+    JOIN process p ON p.pid = s.parent
     JOIN frame f ON f.pid = s.pid AND f.part = 'pml4';
-  SELECT pid, program AS started FROM starting;
+  UPDATE process SET rax = s.pid, state = 'READY' FROM starting s
+    WHERE process.pid = s.parent;
+  SELECT pid, program AS started, parent FROM starting;
 END;
 
 -- 8. Four times a second, the list.

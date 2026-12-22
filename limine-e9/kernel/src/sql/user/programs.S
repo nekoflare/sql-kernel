@@ -9,6 +9,7 @@
 .set SYS_EXIT,   2
 .set SYS_GETPID, 3
 .set SYS_SLEEP,  4      # rdi hundredths of a second
+.set SYS_FORK,   5      # 0 in the child, the child's pid in the parent
 
 .macro syscall_ number
     mov $\number, %eax
@@ -69,3 +70,31 @@
 .section VANDAL, "ax"
     cli
     jmp .
+
+# Forks three times over, so that there are eight; each carries, in a register
+# and on its stack, which of them it is, writes that as a letter and exits.
+.section FAMILY, "ax"
+    xor %ebx, %ebx
+    push $'A'
+    mov $3, %ebp
+1:  syscall_ SYS_FORK
+    add %rbx, %rbx
+    test %rax, %rax
+    jnz 2f
+    inc %rbx
+2:  dec %ebp
+    jnz 1b
+    mov %rbx, %rcx
+    shl $29, %rcx           # they end one after the other
+    add $300000000, %rcx
+3:  dec %rcx
+    jnz 3b
+    pop %rdi
+    add %rbx, %rdi
+    syscall_ SYS_WRITE
+    syscall_ SYS_EXIT
+
+# What it says. It gets as many as there are lines, and no further.
+.section BOMB, "ax"
+1:  syscall_ SYS_FORK
+    jmp 1b
