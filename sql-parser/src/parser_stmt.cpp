@@ -59,6 +59,15 @@ std::string Parser::expect_identifier(const char* what) {
   return text;
 }
 
+bool Parser::match_word(const char* word) {
+  if (current_.kind != TokenKind::Identifier ||
+      to_upper_ascii(current_.text) != word) {
+    return false;
+  }
+  advance();
+  return true;
+}
+
 std::string Parser::parse_optional_alias() {
   if (match(TokenKind::KeywordAs)) return expect_identifier("an alias");
   if (is_identifier_like(current_.kind)) {
@@ -694,8 +703,70 @@ Statement Parser::parse_create() {
   if (match(TokenKind::KeywordIndex)) return parse_create_index(unique);
   if (match(TokenKind::KeywordView)) return parse_create_view(or_replace, temporary);
 
-  fail("expected TABLE, INDEX or VIEW after CREATE, got " +
+  if (match_word("TRIGGER")) {
+    if (unique) fail("UNIQUE is only valid before INDEX");
+    if (or_replace) fail("OR REPLACE is only valid before VIEW");
+    if (temporary) fail("TEMP is not valid before TRIGGER");
+    return parse_create_trigger();
+  }
+
+  fail("expected TABLE, INDEX, VIEW or TRIGGER after CREATE, got " +
        describe(current_));
+}
+
+CreateTriggerStatement Parser::parse_create_trigger() {
+  CreateTriggerStatement statement;
+  if (check(TokenKind::KeywordIf)) {
+    advance();
+    expect(TokenKind::KeywordNot, "'NOT'");
+    expect(TokenKind::KeywordExists, "'EXISTS'");
+    statement.if_not_exists = true;
+  }
+  statement.name = expect_identifier("a trigger name");
+  if (!match_word("AFTER")) {
+    fail("expected AFTER (the only trigger timing), got " +
+         describe(current_));
+  }
+  if (!match(TokenKind::KeywordInsert)) {
+    fail("expected INSERT (the only trigger event), got " +
+         describe(current_));
+  }
+  expect(TokenKind::KeywordOn, "'ON'");
+  statement.table = join(parse_name_parts(), ".");
+  if (match(TokenKind::KeywordFor)) {
+    if (!match_word("EACH")) fail("expected EACH, got " + describe(current_));
+    expect(TokenKind::KeywordRow, "'ROW'");
+  }
+  if (match(TokenKind::KeywordWhen)) {
+    statement.when = make_expr_ptr(parse_expr(0));
+  }
+
+  expect(TokenKind::KeywordBegin, "'BEGIN'");
+  while (!check(TokenKind::KeywordEnd)) {
+    const Token start = current_;
+    Statement parsed = parse_statement();
+    TriggerStep step;
+    step.line = start.line;
+    step.column = start.column;
+    if (auto* s = std::get_if<SelectStatement>(&parsed)) {
+      step.statement = std::move(*s);
+    } else if (auto* s = std::get_if<InsertStatement>(&parsed)) {
+      step.statement = std::move(*s);
+    } else if (auto* s = std::get_if<UpdateStatement>(&parsed)) {
+      step.statement = std::move(*s);
+    } else if (auto* s = std::get_if<DeleteStatement>(&parsed)) {
+      step.statement = std::move(*s);
+    } else {
+      fail_at(start,
+              "a trigger body may only contain SELECT, INSERT, UPDATE and "
+              "DELETE");
+    }
+    statement.body.push_back(std::move(step));
+    expect(TokenKind::Semicolon, "';' after a trigger body statement");
+  }
+  if (statement.body.empty()) fail("a trigger body must not be empty");
+  expect(TokenKind::KeywordEnd, "'END'");
+  return statement;
 }
 
 CreateTableStatement Parser::parse_create_table(bool temporary) {

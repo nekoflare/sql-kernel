@@ -13,7 +13,7 @@ namespace sql {
 // Recursive-descent parser with precedence climbing for expressions.
 //
 // Statements: SELECT / VALUES (with CTEs, joins, set operations), INSERT,
-// UPDATE, DELETE, CREATE TABLE|INDEX|VIEW, DROP, ALTER TABLE and transaction
+// UPDATE, DELETE, CREATE TABLE|INDEX|VIEW|TRIGGER, DROP, ALTER TABLE and transaction
 // control. See README.md for the grammar and its sources.
 //
 // The parser keeps two tokens of lookahead, so lexical errors in the token
@@ -49,6 +49,7 @@ class Parser {
   CreateTableStatement parse_create_table(bool temporary);
   CreateIndexStatement parse_create_index(bool unique);
   CreateViewStatement parse_create_view(bool or_replace, bool temporary);
+  CreateTriggerStatement parse_create_trigger();
   ColumnDef parse_column_def();
   TableConstraint parse_table_constraint();
   std::string parse_referential_action();
@@ -75,6 +76,9 @@ class Parser {
   bool match(TokenKind kind);
   Token expect(TokenKind kind, const char* what);
   std::string expect_identifier(const char* what);
+  // Words that are syntax only inside CREATE TRIGGER (TRIGGER, AFTER, EACH)
+  // are not keywords, so they stay usable as names everywhere else.
+  bool match_word(const char* word);
   std::string parse_optional_alias();
   [[noreturn]] void fail(const std::string& message) const;
   [[noreturn]] void fail_at(const Token& token, const std::string& message) const;

@@ -128,6 +128,33 @@ int main() {
   fill_boot_tables();
   const bool show_headers = std::getenv("SQLOS_SHOW_HEADERS") != nullptr;
   sqlos_program(&on_row, show_headers ? &on_header : nullptr, nullptr);
+  // SQLOS_INTERRUPTS: "vector[:error[:address]],..." delivered in order once
+  // the program is done, each to the triggers, with the cpu row's rip set to
+  // 1000, 2000, ... first so that a test can tell the contexts apart.
+  if (const char* list = std::getenv("SQLOS_INTERRUPTS")) {
+    sqlos::Value* cpu = &sqlos::g_cpu.c0[0];
+    for (int k = 0; k < 21; ++k) cpu[k] = sqlos::Value::i(k);
+    sqlos::g_cpu.count = 1;
+    long long rip = 0;
+    for (const char* p = list; *p != '\0';) {
+      long long v[3] = {0, 0, 0};
+      for (int k = 0; k < 3; ++k) {
+        char* end = nullptr;
+        v[k] = std::strtoll(p, &end, 0);
+        p = end;
+        if (*p != ':') break;
+        ++p;
+      }
+      sqlos::g_cpu.c15[0] = sqlos::Value::i(rip += 1000);
+      sqlos_interrupt(v[0], v[1], v[2], &on_row,
+                      show_headers ? &on_header : nullptr, nullptr);
+      if (*p != ',') break;
+      ++p;
+    }
+    if (std::getenv("SQLOS_SHOW_ARENA") != nullptr) {
+      std::printf("ARENA %u\n", static_cast<unsigned>(sqlos::g_arena_pos));
+    }
+  }
   if (sqlos::g_hosted_out_count > 0) {
     std::printf("OUT %u=%llu (x%u)\n",
                 static_cast<unsigned>(sqlos::g_hosted_out_port),

@@ -91,7 +91,7 @@ The test binary can also be run directly:
 
 ```sh
 ./build/sqlos_tests
-# OK: 129 tests, 283 checks
+# OK: 146 tests, 333 checks
 ```
 
 ## CLI
@@ -141,6 +141,8 @@ each); these tables are backed by hardware or by fixed memory images:
 | `cr3_write` | `value INT` | `INSERT` only | loads the page-table root and flushes the TLB; constant `value` `>= 0` and a multiple of 4096 (so are computed values, trapped otherwise). Hosted records the load for the tests the way port writes are recorded |
 | `memory_map` | `base INT, length INT, type TEXT` | `SELECT` only | none — a full scan of the host-filled boot memory map (one row per region; `type` is `usable` / `reserved` / `acpi_reclaimable` / `acpi_nvs` / `bad` / `bootloader` / `kernel` / `framebuffer` / `reserved_mapped`) |
 | `boot_info` | `hhdm_offset, kernel_phys_base, kernel_virt_base, bootloader, bootloader_version, cmdline, firmware, framebuffer_addr` (all `TEXT`), `framebuffer_width, framebuffer_height, framebuffer_bpp, module_count, boot_time, cr3` (`INT`) | `SELECT` only | none — one row filled by the host at boot. Address columns are `0x`-hex text because upper-half HHDM/kernel addresses don't fit SQL's signed integers; a missing response arrives as `NULL` (`cr3` is the page-table root the program starts from) |
+| `interrupt` | `vector INT, error INT, address INT` | `SELECT` only | the interrupt being handled: one row while its triggers run, none otherwise. `address` is CR2 |
+| `cpu` | `rax` … `r15`, `rip`, `cs`, `rflags`, `rsp`, `ss`, `cr3` (all `INT`) | `SELECT` / `UPDATE` | one row, the interrupted registers. What it holds when the triggers are done is what the CPU goes on with |
 
 Additional rules, enforced by the validator (they are errors, not
 refusals): `io_*_read` is `SELECT`-only, `io_*_write` and `cr3_write` are
@@ -172,15 +174,28 @@ reference it), and the system-table contracts above.
 
 The code generator currently emits: expressions (arithmetic, comparison,
 `AND`/`OR`/`NOT`, `IN`/`BETWEEN`/`LIKE`/`ILIKE`, `CASE`, `CAST`,
-`COALESCE`/`NULLIF`, string/math/bitwise builtins), `SELECT`s over a single
-table or CTE (with `WHERE`, aliases, qualified stars), `INSERT`, `UPDATE`,
-`DELETE`, `CREATE TABLE` (incl. `AS SELECT`), `DROP`/`ALTER`,
+`COALESCE`/`NULLIF`, string/math/bitwise builtins), `SELECT`s over tables,
+CTEs and inner/cross joins of them (with `WHERE`, aliases, qualified stars),
+`ORDER BY`/`LIMIT`/`OFFSET`, the aggregates `count`/`sum`/`avg`/`min`/`max`
+over a whole query, `INSERT`, `UPDATE` (incl. `FROM` one table), `DELETE`,
+`CREATE TRIGGER ... AFTER INSERT ON interrupt`, `CREATE TABLE` (incl. `AS SELECT`), `DROP`/`ALTER`,
 `CREATE VIEW`/`CREATE INDEX` (tracked in the catalog; no runtime effect),
 `VALUES`, a single recursive CTE (`WITH RECURSIVE`, anchor
 `UNION ALL` term) compiled to a worklist loop, and uncorrelated scalar
-subqueries `(SELECT ...)` evaluated inline — NULL when the subquery
+subqueries `(SELECT ...)` — NULL when the subquery
 returns no rows, `trap()` when it returns more than one (the standard SQL
 error, through the project's defined-failure channel).
+
+* **Joins** are nested loops in `FROM` order, each condition tested at the
+  outermost loop that has all it needs. One hardware table may take part: it
+  is always the innermost loop, so its address can come from the other rows
+  (`FROM n JOIN phys ON phys.address = 4096 + n.i * 8`).
+* **`ORDER BY`** collects rows in a buffer of `SQLOS_TABLE_CAP` and sorts them
+  stably; more rows than that trap. NULLs sort as in PostgreSQL (last, or
+  first with `DESC`).
+* **A statement does not see its own changes**: subqueries are evaluated once,
+  before the first row, except those that read hardware and those in a `CASE`
+  branch, which run where they stand.
 
 Everything else **validates but is refused at codegen** with a precise
 message — never silently compiled wrong, never partially written. The
@@ -188,15 +203,15 @@ messages below are representative (one per line); each is an exact string
 in the compiler, asserted by the tests:
 
 ```text
-not yet compiled: JOIN
-not yet compiled: multiple FROM items (joins)
-not yet compiled: aggregate function 'count'
+not yet compiled: LEFT JOIN
+not yet compiled: JOIN ... USING
+not yet compiled: JOIN of two hardware tables
+not yet compiled: column 'id' next to an aggregate function (GROUP BY)
 not yet compiled: GROUP BY
 not yet compiled: HAVING
 not yet compiled: DISTINCT
-not yet compiled: ORDER BY
-not yet compiled: LIMIT
-not yet compiled: OFFSET
+not yet compiled: LIMIT on a recursive CTE
+not yet compiled: trigger on table 'users' (only on 'interrupt')
 not yet compiled: set operation UNION
 not yet compiled: window function
 not yet compiled: EXISTS
@@ -351,6 +366,29 @@ an absent `wait` contract does not swallow the other conjuncts,
 leans on — a scalar subquery in the term is fine as long as it does not
 reference the CTE itself.
 
+## Triggers and processes
+
+`CREATE TRIGGER name AFTER INSERT ON interrupt [WHEN ...] BEGIN ...; END`
+compiles to a function the kernel calls for every interrupt, exception and
+`int 0x80`, in the order the triggers were created. `NEW` is the interrupt.
+A `SELECT` in a body goes to the host like any other. Bodies run with
+interrupts off; text they make is given back afterwards unless they stored it.
+
+The hardware layer copies the registers into `cpu`, runs the triggers and
+loads `cpu` back; it knows nothing of processes. With them being rows of a
+table, a context switch is
+
+```sql
+UPDATE process SET rax = cpu.rax, ... FROM cpu
+  WHERE process.pid = (SELECT pid FROM current);
+UPDATE current SET pid = (SELECT pid FROM process WHERE state = 'READY'
+                          ORDER BY class DESC, vruntime, pid LIMIT 1);
+UPDATE cpu SET rax = p.rax, ... FROM process p
+  WHERE p.pid = (SELECT pid FROM current);
+```
+
+`../limine-e9/kernel/src/sql/processes.sql` is a kernel made that way.
+
 ## The runtime
 
 Generated code includes exactly one header,
@@ -461,6 +499,10 @@ See `../limine-e9/README.md` for details.
    controller-port scoping of the hosted hook, and `wait` refused when
    written as a column filter).
 
+   Joins, ordering, aggregates, `UPDATE ... FROM` and triggers run here too:
+   `SQLOS_INTERRUPTS=vector[:error[:address]],...` has the driver deliver
+   interrupts once the program is done.
+
 `tests/test_validate.cpp` covers the validator (catalog, contracts, types,
 recursive-CTE structure, issue positions).
 
@@ -489,12 +531,12 @@ sql-os/
 
 ## Status
 
-Validator and codegen v1 are complete and tested (129 tests, 283 checks),
+Validator and codegen v1 are complete and tested (146 tests, 333 checks),
 and the whole pipeline boots: `../limine-e9/` compiles an SQL program into
 a Limine kernel that writes port 0xE9 on real (emulated) hardware — boot
 tables, the pure-SQL page allocator, and virtual memory (SQL writes the
-page tables, the CPU walks them) included. Next steps on the
-compiler side: joins and aggregation, `ORDER BY`/`LIMIT`, correlated
+page tables, the CPU walks them) and preemptive processes included. Next
+steps on the compiler side: `GROUP BY`, outer joins, correlated
 subqueries (`EXISTS` / `IN (SELECT ...)` still refuse), and `RETURNING` —
 each one moves from `not yet compiled:` to codegen coverage behind this
 same test contract.

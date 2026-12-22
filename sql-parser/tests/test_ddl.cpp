@@ -78,7 +78,7 @@ TEST(create_table_variants) {
 
 TEST(create_table_errors) {
   CHECK_THROWS_MSG(parse_sql("CREATE TABLE t;"), "'('");
-  CHECK_THROWS_MSG(parse_sql("CREATE FOO t"), "expected TABLE, INDEX or VIEW");
+  CHECK_THROWS_MSG(parse_sql("CREATE FOO t"), "expected TABLE, INDEX, VIEW or TRIGGER");
 }
 
 // ---------------------------------------------------------------------------
@@ -180,6 +180,55 @@ TEST(alter_table) {
 
 TEST(alter_table_errors) {
   CHECK_THROWS_MSG(parse_sql("ALTER TABLE t;"), "expected ADD, DROP or RENAME");
+}
+
+// ---------------------------------------------------------------------------
+// Triggers
+// ---------------------------------------------------------------------------
+
+TEST(create_trigger) {
+  const sql::CreateTriggerStatement t =
+      std::get<sql::CreateTriggerStatement>(parse_sql(
+          "CREATE TRIGGER tick AFTER INSERT ON interrupt FOR EACH ROW\n"
+          "WHEN NEW.vector = 32\n"
+          "BEGIN\n"
+          "  UPDATE t SET n = CASE WHEN n > 9 THEN 0 ELSE n + 1 END;\n"
+          "  INSERT INTO io_8_write (port, value) VALUES (32, 32);\n"
+          "END;"));
+  CHECK_EQ(t.name, std::string("tick"));
+  CHECK_EQ(t.table, std::string("interrupt"));
+  CHECK(t.when != nullptr);
+  CHECK_EQ(t.body.size(), std::size_t{2});
+  CHECK(std::holds_alternative<sql::UpdateStatement>(t.body[0].statement));
+  CHECK_EQ(t.body[0].line, std::size_t{4});
+  CHECK_EQ(t.body[1].line, std::size_t{5});
+  CHECK_EQ(t.body[1].column, std::size_t{3});
+
+  CHECK_ROUND_TRIP(
+      "CREATE TRIGGER t AFTER INSERT ON a WHEN NEW.x = 1 BEGIN "
+      "DELETE FROM b WHERE c = 1; SELECT 1; END");
+  CHECK_ROUND_TRIP(
+      "CREATE TRIGGER IF NOT EXISTS t AFTER INSERT ON a FOR EACH ROW BEGIN "
+      "SELECT 1; END");
+  // The trigger's words are not reserved anywhere else.
+  CHECK_ROUND_TRIP("SELECT after, each, trigger FROM new");
+}
+
+TEST(create_trigger_errors) {
+  CHECK_THROWS_MSG(parse_sql("CREATE TRIGGER t BEFORE INSERT ON a BEGIN "
+                             "SELECT 1; END"),
+                   "expected AFTER");
+  CHECK_THROWS_MSG(parse_sql("CREATE TRIGGER t AFTER DELETE ON a BEGIN "
+                             "SELECT 1; END"),
+                   "expected INSERT");
+  CHECK_THROWS_MSG(parse_sql("CREATE TRIGGER t AFTER INSERT ON a BEGIN END"),
+                   "must not be empty");
+  CHECK_THROWS_MSG(parse_sql("CREATE TRIGGER t AFTER INSERT ON a BEGIN "
+                             "CREATE TABLE b (x INT); END"),
+                   "may only contain");
+  CHECK_THROWS_MSG(parse_sql("CREATE TRIGGER t AFTER INSERT ON a BEGIN "
+                             "SELECT 1 END"),
+                   "expected");
 }
 
 // ---------------------------------------------------------------------------

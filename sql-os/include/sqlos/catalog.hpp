@@ -56,8 +56,16 @@ enum class SystemClass {
   Memory,   // memory / volatile_memory / virt_memory — SELECT / INSERT / UPDATE
   Boot,     // boot_info / memory_map — SELECT only, host-filled at boot
   Phys,     // phys — qword window onto physical RAM, SELECT / INSERT / UPDATE
-  Cr3Write  // cr3_write — INSERT only: load the page-table root (CR3)
+  Cr3Write,  // cr3_write — INSERT only: load the page-table root (CR3)
+  Cpu,       // cpu — one row, the interrupted context: SELECT / UPDATE
+  Interrupt  // interrupt — SELECT only: the hardware inserts, triggers fire
 };
+
+// Tables a program can only read.
+inline bool select_only(SystemClass sys) {
+  return sys == SystemClass::IoRead || sys == SystemClass::Boot ||
+         sys == SystemClass::Interrupt;
+}
 
 enum class TableKind { Table, View };
 

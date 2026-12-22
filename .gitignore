@@ -4,3 +4,6 @@ e9.log
 # Generated from program.sql by `sqlos --emit`
 # (make -C limine-e9 regenerates it from the SQL source)
 limine-e9/kernel/src/sql/program.cpp
+
+# Which SQL program the kernel was last built from
+limine-e9/kernel/src/sql/.choice

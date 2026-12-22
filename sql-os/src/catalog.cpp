@@ -82,6 +82,35 @@ Table make_cr3_write_table() {
   return table;
 }
 
+// The interrupted context, always one row: whatever the CPU was running when
+// the interrupt arrived. What the row holds when the triggers are done is
+// what the CPU goes on with, so a context switch is an UPDATE of it. Column
+// order mirrors CpuStore in the runtime.
+Table make_cpu_table() {
+  Table table;
+  table.name = "cpu";
+  table.sys = SystemClass::Cpu;
+  for (const char* reg :
+       {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+        "r15", "rip", "cs", "rflags", "rsp", "ss", "cr3"}) {
+    table.columns.push_back({reg, Type::Int});
+  }
+  return table;
+}
+
+// One row for each interrupt, exception or `int 0x80`, there only while its
+// triggers run. Nothing but the hardware inserts into it.
+Table make_interrupt_table() {
+  Table table;
+  table.name = "interrupt";
+  table.sys = SystemClass::Interrupt;
+  table.columns.push_back({"vector", Type::Int});
+  table.columns.push_back({"error", Type::Int});    // error code, or 0
+  table.columns.push_back({"address", Type::Int});  // CR2: page faults
+  return table;
+}
+
 // The boot environment as SQL sees it: one row per Limine memory-map
 // entry. Address columns are TEXT hex — upper-half HHDM/kernel addresses
 // do not fit SQL's signed integers — while lengths stay INT so they
@@ -249,6 +278,10 @@ Catalog::Catalog() {
   const Table boot_info = make_boot_info_table();
   tables_.emplace(key(memory_map.name), memory_map);
   tables_.emplace(key(boot_info.name), boot_info);
+  const Table cpu = make_cpu_table();
+  const Table interrupt = make_interrupt_table();
+  tables_.emplace(key(cpu.name), cpu);
+  tables_.emplace(key(interrupt.name), interrupt);
 }
 
 const Table* Catalog::find(std::string_view name) const {

@@ -414,14 +414,25 @@ TEST(generate_structure) {
 
 TEST(refusals_select) {
   CHECK_REFUSED(std::string(kSchema) +
-                    "SELECT * FROM users u JOIN orders o ON u.id = o.user_id;",
-                "not yet compiled: JOIN");
-  CHECK_REFUSED(std::string(kSchema) + "SELECT * FROM users, orders;",
-                "not yet compiled: multiple FROM items");
-  CHECK_REFUSED(std::string(kSchema) + "SELECT count(id) FROM users;",
-                "not yet compiled: aggregate function 'count'");
-  CHECK_REFUSED(std::string(kSchema) + "SELECT sum(age) FROM users;",
-                "not yet compiled: aggregate function 'sum'");
+                    "SELECT * FROM users u LEFT JOIN orders o "
+                    "ON u.id = o.user_id;",
+                "not yet compiled: LEFT JOIN");
+  CHECK_REFUSED(std::string(kSchema) +
+                    "SELECT total FROM users JOIN orders USING (id);",
+                "not yet compiled: JOIN ... USING");
+  CHECK_REFUSED("SELECT a.value FROM memory a, phys b "
+                "WHERE a.address = 8 AND b.address = 8;",
+                "not yet compiled: JOIN of two hardware tables");
+  CHECK_REFUSED(std::string(kSchema) +
+                    "SELECT id FROM users WHERE count(id) > 1;",
+                "not yet compiled: aggregate function 'count' outside");
+  CHECK_REFUSED(std::string(kSchema) + "SELECT count(DISTINCT id) FROM users;",
+                "not yet compiled: DISTINCT in an aggregate");
+  CHECK_REFUSED(std::string(kSchema) + "SELECT id, count(*) FROM users;",
+                "not yet compiled: column 'id' next to an aggregate");
+  CHECK_REFUSED(std::string(kSchema) +
+                    "SELECT id AS k FROM users ORDER BY k + 1;",
+                "not yet compiled: ORDER BY expression over the output");
   CHECK_REFUSED(std::string(kSchema) +
                     "SELECT age, count(*) FROM users GROUP BY age;",
                 "not yet compiled: GROUP BY");
@@ -429,12 +440,6 @@ TEST(refusals_select) {
                 "not yet compiled: HAVING");
   CHECK_REFUSED(std::string(kSchema) + "SELECT DISTINCT age FROM users;",
                 "not yet compiled: DISTINCT");
-  CHECK_REFUSED(std::string(kSchema) + "SELECT id FROM users ORDER BY id;",
-                "not yet compiled: ORDER BY");
-  CHECK_REFUSED(std::string(kSchema) + "SELECT id FROM users LIMIT 3;",
-                "not yet compiled: LIMIT");
-  CHECK_REFUSED(std::string(kSchema) + "SELECT id FROM users OFFSET 3;",
-                "not yet compiled: OFFSET");
   CHECK_REFUSED(std::string(kSchema) +
                     "SELECT id FROM users UNION SELECT id FROM orders;",
                 "not yet compiled: set operation UNION");
@@ -475,11 +480,19 @@ TEST(refusals_dml) {
                 "not yet compiled: ON CONFLICT");
   CHECK_REFUSED(std::string(kSchema) + "INSERT OR IGNORE INTO users (id) VALUES (1);",
                 "not yet compiled: INSERT OR IGNORE");
-  CHECK_REFUSED(std::string(kSchema) + "UPDATE users SET age = 1 FROM orders;",
-                "not yet compiled: UPDATE ... FROM");
+  CHECK_REFUSED(std::string(kSchema) +
+                    "UPDATE users SET age = 1 FROM orders, nodes;",
+                "not yet compiled: UPDATE ... FROM with anything but one");
+  CHECK_REFUSED(std::string(kSchema) +
+                    "UPDATE users SET age = u.age FROM users u;",
+                "not yet compiled: UPDATE ... FROM the same table");
   CHECK_REFUSED(std::string(kSchema) +
                     "WITH c AS (SELECT 1) INSERT INTO users (id) SELECT 1;",
-                "not yet compiled: WITH clause on INSERT");
+                "not yet compiled: non-recursive CTE 'c'");
+  CHECK_REFUSED(std::string(kSchema) +
+                    "CREATE TRIGGER t AFTER INSERT ON users BEGIN "
+                    "DELETE FROM orders; END;",
+                "not yet compiled: trigger on table 'users'");
   CHECK_REFUSED(std::string(kSchema) + "INSERT INTO memory DEFAULT VALUES;",
                 "not yet compiled: DEFAULT VALUES on system tables");
 }
@@ -512,6 +525,10 @@ TEST(refusals_cte_hardware) {
           "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL "
           "SELECT o.id FROM c JOIN orders o ON c.n = o.id) SELECT * FROM c;",
       "not yet compiled: JOIN or subquery in recursive term");
+  // A limit on the recursion as a whole must not be dropped.
+  CHECK_REFUSED("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL "
+                "SELECT n + 1 FROM c LIMIT 5) SELECT n FROM c;",
+                "not yet compiled: LIMIT on a recursive CTE");
   CHECK_REFUSED(std::string(kSchema) +
                     "SELECT y FROM (SELECT id AS y FROM users);",
                 "not yet compiled: subquery in FROM");
@@ -534,12 +551,28 @@ TEST(refusals_cte_hardware) {
 TEST(refusal_position) {
   // The refusal is reported at the statement that could not be compiled.
   const EmitOutcome o = emit_program(
-      "SELECT 1;\nCREATE TABLE t1 (a INT);\nSELECT count(a) FROM t1;");
+      "SELECT 1;\nCREATE TABLE t1 (a INT);\nSELECT DISTINCT a FROM t1;");
   CHECK(o.validated);
   CHECK(!o.generated);
-  CHECK_EQ(o.message, std::string("not yet compiled: aggregate function 'count'"));
+  CHECK_EQ(o.message, std::string("not yet compiled: DISTINCT"));
   CHECK_EQ(o.pos.line, std::size_t{3});
   CHECK_EQ(o.pos.column, std::size_t{1});
+
+  // Inside a trigger, at the statement of its body; after one, still right.
+  const EmitOutcome in = emit_program(
+      "CREATE TRIGGER a AFTER INSERT ON interrupt BEGIN SELECT 1; END;\n"
+      "CREATE TRIGGER b AFTER INSERT ON interrupt BEGIN\n"
+      "  SELECT CASE WHEN 1 = 1 THEN 1 END;\n"
+      "  SELECT DISTINCT 1;\n"
+      "END;");
+  CHECK_EQ(in.pos.line, std::size_t{4});
+  CHECK_EQ(in.pos.column, std::size_t{3});
+  const EmitOutcome after = emit_program(
+      "CREATE TRIGGER a AFTER INSERT ON interrupt BEGIN\n"
+      "  SELECT CASE WHEN 1 = 1 THEN 1 END; SELECT 2;\n"
+      "END;\n"
+      "SELECT DISTINCT 1;");
+  CHECK_EQ(after.pos.line, std::size_t{4});
 }
 
 // ---------------------------------------------------------------------------
@@ -592,8 +625,8 @@ TEST(compile_scalar_subquery) {
       "scalar_subquery");
   // Refusals that live behind the subquery still hold on the new path.
   CHECK_REFUSED(std::string(kSchema) +
-                    "SELECT (SELECT users.id FROM users, orders);",
-                "not yet compiled: multiple FROM items (joins)");
+                    "SELECT (SELECT DISTINCT id FROM users);",
+                "not yet compiled: DISTINCT");
   CHECK_REFUSED(
       std::string(kSchema) +
           "SELECT id FROM users WHERE id = ANY (SELECT id FROM orders);",
@@ -763,6 +796,171 @@ TEST(run_wait_without_condition) {
   CHECK_RUNS("SELECT port, value, wait FROM io_8_read WHERE port = 96"
              " AND wait = 4000;",
              "wait_bare", "96|170|4000", "0xAA");
+}
+
+// ---------------------------------------------------------------------------
+// Joins, ordering, aggregates
+// ---------------------------------------------------------------------------
+
+const char* kPeople =
+    "CREATE TABLE p (id INT, name TEXT, age INT);"
+    "CREATE TABLE o (pid INT, item TEXT);"
+    "INSERT INTO p VALUES (1, 'ada', 36), (2, 'bob', NULL), (3, 'cyd', 20);"
+    "INSERT INTO o VALUES (1, 'x'), (3, 'y'), (1, 'z');";
+
+TEST(run_join) {
+  CHECK_RUNS(std::string(kPeople) +
+                 "SELECT p.name, o.item FROM p JOIN o ON o.pid = p.id;"
+                 "SELECT * FROM p, o WHERE pid = id AND age < 30;"
+                 "SELECT a.id, b.id FROM p a CROSS JOIN p b "
+                 "WHERE a.id < b.id;",
+             "join", "ada|x\nada|z\ncyd|y\n3|cyd|20|3|y\n1|2\n1|3\n2|3", "");
+  // A hardware table joins as the innermost loop, its address computed from
+  // the rows around it, wherever it stands in FROM.
+  CHECK_RUNS("INSERT INTO phys VALUES (4096, 11), (4104, 22), (4112, 33);"
+             "CREATE TABLE n (i INT); INSERT INTO n VALUES (0), (1), (2);"
+             "INSERT INTO phys SELECT 8192 + n.i * 8, phys.value + 1 "
+             "FROM n JOIN phys ON phys.address = 4096 + n.i * 8;"
+             "SELECT i, value FROM phys, n WHERE address = 8192 + i * 8;",
+             "join_phys", "0|12\n1|23\n2|34", "");
+}
+
+TEST(run_order_limit) {
+  CHECK_RUNS(std::string(kPeople) +
+                 "SELECT name, item FROM p JOIN o ON pid = id "
+                 "ORDER BY name DESC, 2;"
+                 "SELECT id FROM p ORDER BY age;"
+                 "SELECT id FROM p ORDER BY age DESC;"
+                 "SELECT id FROM p ORDER BY age DESC NULLS LAST LIMIT 2;"
+                 "SELECT id AS k FROM p ORDER BY k DESC LIMIT 1 OFFSET 1;"
+                 "SELECT id FROM p ORDER BY 0 - id LIMIT 1;",
+             "order",
+             "cyd|y\nada|x\nada|z\n3\n1\n2\n2\n1\n3\n1\n3\n2\n3", "");
+  CHECK_RUNS(std::string(kPeople) +
+                 "SELECT id FROM p LIMIT 1 OFFSET 1; SELECT id FROM p LIMIT 0;"
+                 "SELECT id FROM p LIMIT NULL OFFSET 2;"
+                 "VALUES (3), (1), (2) ORDER BY 1 LIMIT 2;",
+             "limit", "2\n3\n1\n2", "");
+  CHECK_DIES("SELECT 1 LIMIT 0 - 1;", "limit_negative");
+  // Stable, and right on either side of every power of two.
+  CHECK_RUNS("CREATE TABLE n (i INT);"
+             "INSERT INTO n WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL "
+             "SELECT i + 1 FROM c WHERE i < 999) SELECT i * 7919 % 1000 FROM c;"
+             "CREATE TABLE s AS SELECT i, i % 10 AS k FROM n ORDER BY i;"
+             "CREATE TABLE t AS SELECT i, k FROM s ORDER BY k DESC;"
+             "SELECT i FROM t LIMIT 3; SELECT i FROM t LIMIT 2 OFFSET 998;",
+             "order_stable", "9\n19\n29\n980\n990", "");
+}
+
+TEST(run_aggregates) {
+  CHECK_RUNS(std::string(kPeople) +
+                 "SELECT count(*), count(age), sum(age), min(name), max(age), "
+                 "avg(age), max(age) - min(age) FROM p;"
+                 "SELECT count(*), sum(age) FROM p WHERE id > 9;"
+                 "SELECT id FROM p WHERE age = (SELECT min(age) FROM p);"
+                 "SELECT count(*), count(item) FROM p, o;",
+             "aggregates", "3|2|56|ada|36|28|16\n0|NULL\n3\n9|9", "");
+}
+
+TEST(run_update_from) {
+  CHECK_RUNS(std::string(kPeople) +
+                 "UPDATE p SET age = o.pid * 100, name = o.item FROM o "
+                 "WHERE o.pid = p.id; SELECT * FROM p;",
+             "update_from", "1|x|100\n2|bob|NULL\n3|y|300", "");
+}
+
+// A statement works on the tables as they were when it started.
+TEST(run_statement_snapshot) {
+  CHECK_RUNS("CREATE TABLE t (x INT); INSERT INTO t VALUES (1), (2);"
+             "INSERT INTO t SELECT x + 10 FROM t; SELECT x FROM t;",
+             "insert_self", "1\n2\n11\n12", "");
+  CHECK_RUNS("CREATE TABLE t (x INT); INSERT INTO t VALUES (9), (5), (1);"
+             "UPDATE t SET x = x + (SELECT max(x) FROM t); SELECT x FROM t;"
+             "DELETE FROM t WHERE x > (SELECT min(x) FROM t);"
+             "SELECT x FROM t;",
+             "update_self", "18\n14\n10\n10", "");
+}
+
+TEST(run_power_sign) {
+  CHECK_RUNS("SELECT 2 ^ 3, 2 ^ 4, (-2) ^ 3, (-2) ^ 4, 2 ^ (-3);", "power",
+             "8|16|-8|16|0.125", "");
+}
+
+// ---------------------------------------------------------------------------
+// Triggers
+// ---------------------------------------------------------------------------
+
+void check_interrupts(const char* file, int line, const std::string& src,
+                      const std::string& name, const std::string& interrupts,
+                      const std::string& expected) {
+  ::setenv("SQLOS_INTERRUPTS", interrupts.c_str(), 1);
+  ::setenv("SQLOS_SHOW_ARENA", "1", 1);
+  check_runs(file, line, src, name, expected, "", false);
+  ::unsetenv("SQLOS_INTERRUPTS");
+  ::unsetenv("SQLOS_SHOW_ARENA");
+}
+#define CHECK_INTERRUPTS(src, name, interrupts, expected)                      \
+  do {                                                                         \
+    ++::testing::check_count();                                                \
+    check_interrupts(__FILE__, __LINE__, (src), (name), (interrupts),          \
+                     (expected));                                              \
+  } while (0)
+
+TEST(run_triggers) {
+  // In the order they were created, each only when its WHEN holds; NEW is
+  // the interrupt, in subqueries too, and the row is gone afterwards.
+  CHECK_INTERRUPTS(
+      "CREATE TABLE t (n INT); INSERT INTO t VALUES (0);"
+      "CREATE TRIGGER a AFTER INSERT ON interrupt WHEN NEW.vector = 32 BEGIN "
+      "  UPDATE t SET n = n + 1; END;"
+      "CREATE TRIGGER b AFTER INSERT ON interrupt BEGIN "
+      "  SELECT NEW.vector, n, (SELECT error + NEW.address FROM interrupt) "
+      "    FROM t; END;"
+      "SELECT count(*) FROM interrupt;",
+      "triggers", "32,14:2:40,32", "0\n32|1|0\n14|1|42\n32|2|0\nARENA 0");
+}
+
+TEST(run_context_switch) {
+  // Two processes take turns: each comes back with the registers it left.
+  CHECK_INTERRUPTS(
+      "CREATE TABLE process (pid INT, rip INT, runs INT);"
+      "CREATE TABLE current (pid INT);"
+      "INSERT INTO process VALUES (0, NULL, 0), (1, 77, 0);"
+      "INSERT INTO current VALUES (0);"
+      "CREATE TRIGGER s AFTER INSERT ON interrupt BEGIN "
+      "  UPDATE process SET rip = cpu.rip, runs = runs + 1 FROM cpu "
+      "    WHERE process.pid = (SELECT pid FROM current);"
+      "  UPDATE current SET pid = (SELECT pid FROM process "
+      "    ORDER BY runs, pid LIMIT 1);"
+      "  UPDATE cpu SET rip = p.rip FROM process p "
+      "    WHERE p.pid = (SELECT pid FROM current);"
+      "  SELECT rip FROM cpu; END;",
+      "context_switch", "32,32,32", "77\n1000\n2000\nARENA 0");
+}
+
+TEST(run_trigger_arena) {
+  // Text a trigger only looks at is given back, text it stores is kept.
+  CHECK_INTERRUPTS(
+      "CREATE TABLE t (s TEXT);"
+      "CREATE TRIGGER a AFTER INSERT ON interrupt BEGIN "
+      "  SELECT 'ab' || 'cd'; END;"
+      "CREATE TRIGGER b AFTER INSERT ON interrupt WHEN NEW.vector = 1 BEGIN "
+      "  INSERT INTO t VALUES ('x' || 'y'); SELECT s FROM t; END;",
+      "trigger_arena", "2,1,2", "abcd\nabcd\nxy\nabcd\nARENA 6");
+  // A CTE in a trigger starts over every time.
+  CHECK_INTERRUPTS(
+      "CREATE TRIGGER a AFTER INSERT ON interrupt BEGIN "
+      "  WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c "
+      "    WHERE n < 3) SELECT sum(n) FROM c; END;",
+      "trigger_cte", "2,2", "6\n6\nARENA 0");
+}
+
+// The kernel itself: nothing of it may be refused or warned about.
+TEST(compile_processes) {
+  const std::string sql = read_file(std::string(SQLOS_TEST_ROOT) +
+                                    "/../limine-e9/kernel/src/sql/processes.sql");
+  CHECK(!sql.empty());
+  CHECK_COMPILES(sql, "processes");
 }
 
 TEST(refusals_wait) {

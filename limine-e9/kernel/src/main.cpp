@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <limine.h>
 #include "sqlos/runtime/sqlos_runtime.hpp"
+#include "interrupts.hpp"
 
 // Set the base revision to 6, this is recommended as this is the latest
 // base revision described by the Limine boot protocol specification.
@@ -463,6 +464,102 @@ void init_boot_tables() {
 
 }
 
+// --- interrupts --------------------------------------------------------------
+//
+// The interrupted registers become the one row of `cpu`, the triggers on
+// `interrupt` run, and the CPU goes on with whatever the row holds then. The
+// kernel does not know what a process is: that is a table of the program's.
+
+namespace {
+
+// The registers in the order of the cpu table's columns, cr3 (the last one)
+// aside. Must match make_cpu_table() in sql-os/src/catalog.cpp.
+constexpr std::uint64_t InterruptFrame::*kRegisters[] = {
+    &InterruptFrame::rax, &InterruptFrame::rbx, &InterruptFrame::rcx,
+    &InterruptFrame::rdx, &InterruptFrame::rsi, &InterruptFrame::rdi,
+    &InterruptFrame::rbp, &InterruptFrame::r8,  &InterruptFrame::r9,
+    &InterruptFrame::r10, &InterruptFrame::r11, &InterruptFrame::r12,
+    &InterruptFrame::r13, &InterruptFrame::r14, &InterruptFrame::r15,
+    &InterruptFrame::rip, &InterruptFrame::cs,  &InterruptFrame::rflags,
+    &InterruptFrame::rsp, &InterruptFrame::ss,
+};
+constexpr sqlos::u32 kRegisterCount = sizeof(kRegisters) / sizeof(*kRegisters);
+
+// CpuStore is one Value array of one row for each column, in column order.
+sqlos::Value &cpu_cell(sqlos::u32 column) {
+    return (&sqlos::g_cpu.c0[0])[column];
+}
+static_assert(offsetof(sqlos::CpuStore, c20) ==
+              offsetof(sqlos::CpuStore, c0) + kRegisterCount * sizeof(sqlos::Value));
+
+void put_text(const char *s) {
+    while (*s != '\0') e9_putc(*s++);
+}
+
+void put_hex(const char *label, std::uint64_t v) {
+    char buf[24];
+    put_text(label);
+    put_bytes(buf, fmt_hex(v, buf));
+}
+
+[[noreturn]] void panic(const char *why, const InterruptFrame *frame) {
+    asm volatile ("cli");
+    flush_table();
+    put_text("\npanic: ");
+    put_text(why);
+    put_hex(": vector ", frame->vector);
+    put_hex(" error ", frame->error);
+    put_hex(" rip ", frame->rip);
+    put_hex(" cs ", frame->cs);
+    put_hex(" rsp ", frame->rsp);
+    std::uint64_t cr2;
+    asm volatile ("mov %%cr2, %0" : "=r"(cr2));
+    put_hex(" cr2 ", cr2);
+    e9_putc('\n');
+    for (;;) asm volatile ("hlt");
+}
+
+}
+
+extern "C" void interrupt_handler(InterruptFrame *frame) {
+    // The kernel only takes interrupts in the idle loop below, where nothing
+    // can fault: an exception in it is a bug, or the program's trap() (ud2).
+    if (frame->vector < 32 && (frame->cs & 3) == 0) {
+        panic(frame->vector == 6 ? "SQL trap" : "exception in the kernel", frame);
+    }
+    // A process with SSE or x87 state would lose it to the SQL below, so it
+    // is not given the unit (CR0.TS): touching it is exception 7.
+    asm volatile ("clts");
+
+    std::uint64_t cr2, cr3;
+    asm volatile ("mov %%cr2, %0" : "=r"(cr2));
+    asm volatile ("mov %%cr3, %0" : "=r"(cr3));
+    for (sqlos::u32 i = 0; i < kRegisterCount; ++i) {
+        cpu_cell(i) = sqlos::Value::i(static_cast<sqlos::i64>(frame->*kRegisters[i]));
+    }
+    cpu_cell(kRegisterCount) = sqlos::Value::i(static_cast<sqlos::i64>(cr3));
+
+    sqlos_interrupt(static_cast<sqlos::i64>(frame->vector),
+                    static_cast<sqlos::i64>(frame->error),
+                    static_cast<sqlos::i64>(cr2), print_row, print_header, nullptr);
+
+    for (sqlos::u32 i = 0; i <= kRegisterCount; ++i) {
+        if (cpu_cell(i).kind != sqlos::Kind::Int) panic("cpu row is not all integers", frame);
+    }
+    for (sqlos::u32 i = 0; i < kRegisterCount; ++i) {
+        frame->*kRegisters[i] = static_cast<std::uint64_t>(cpu_cell(i).as_int);
+    }
+    // The SQL may have loaded another root meanwhile: the row has the say.
+    asm volatile ("mov %0, %%cr3"
+                  : : "r"(static_cast<std::uint64_t>(cpu_cell(kRegisterCount).as_int))
+                  : "memory");
+    if ((frame->cs & 3) != 0) {
+        std::uint64_t cr0;
+        asm volatile ("mov %%cr0, %0" : "=r"(cr0));
+        asm volatile ("mov %0, %%cr0" : : "r"(cr0 | (std::uint64_t{1} << 3)));
+    }
+}
+
 // The following will be our kernel's entry point.
 // If renaming kmain() to something else, make sure to change the
 // linker script accordingly.
@@ -486,11 +583,14 @@ extern "C" void kmain() {
     // do real outb to 0xE9; each result set's column names go to
     // print_header, and every row it SELECTs is handed to print_row.
     init_boot_tables();
+    sqlos::g_cpu.count = 1;
+    interrupts_init();
     sqlos_program(print_row, print_header, nullptr);
 
     // The final result set ends with the program.
     flush_table();
 
-    // We're done, just hang...
-    hcf();
+    // From here on the program lives in its triggers. Without any, or
+    // without an interrupt it has unmasked, this just hangs.
+    for (;;) asm volatile ("sti; hlt");
 }

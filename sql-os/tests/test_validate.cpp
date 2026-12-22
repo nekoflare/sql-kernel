@@ -806,3 +806,41 @@ TEST(full_os_program) {
       "SELECT value FROM volatile_memory WHERE address IN (100, 200);"
       "COMMIT;");
 }
+
+TEST(triggers_and_interrupt_tables) {
+  CHECK_VALID(
+      std::string(kSchema) +
+      "CREATE TRIGGER t AFTER INSERT ON interrupt WHEN NEW.vector = 32 BEGIN "
+      "UPDATE cpu SET rip = nodes.id FROM nodes WHERE nodes.id = NEW.error;"
+      "INSERT INTO logs (id) SELECT vector FROM interrupt "
+      "WHERE address = NEW.address; END;");
+  CHECK_INVALID("CREATE TRIGGER t AFTER INSERT ON nope BEGIN SELECT 1; END;",
+                "unknown table 'nope'");
+  CHECK_INVALID(
+      "CREATE TRIGGER t AFTER INSERT ON interrupt WHEN NEW.nope = 1 BEGIN "
+      "SELECT 1; END;",
+      "nope");
+  CHECK_INVALID(
+      "CREATE TRIGGER t AFTER INSERT ON interrupt WHEN NEW.vector BEGIN "
+      "SELECT 1; END;",
+      "WHEN condition must be boolean");
+  CHECK_INVALID(
+      "CREATE TRIGGER t AFTER INSERT ON interrupt BEGIN SELECT 1; END;"
+      "CREATE TRIGGER t AFTER INSERT ON interrupt BEGIN SELECT 1; END;",
+      "trigger 't' already exists");
+  // NEW is a trigger's.
+  CHECK_INVALID("SELECT NEW.vector;", "vector");
+
+  CHECK_INVALID("INSERT INTO interrupt VALUES (1, 2, 3);",
+                "'interrupt' accepts SELECT only");
+  CHECK_INVALID("DELETE FROM cpu;", "'cpu' accepts SELECT and UPDATE only");
+  CHECK_INVALID("INSERT INTO cpu (rax) VALUES (1);",
+                "'cpu' accepts SELECT and UPDATE only");
+  // A join's ON states a hardware contract as well as WHERE does; an outer
+  // one's does not: rows it rejects are still there.
+  CHECK_VALID(std::string(kSchema) +
+              "SELECT value FROM nodes JOIN phys ON address = id * 8;");
+  CHECK_INVALID(std::string(kSchema) +
+                    "SELECT value FROM nodes LEFT JOIN phys ON address = id;",
+                "require an address constraint");
+}

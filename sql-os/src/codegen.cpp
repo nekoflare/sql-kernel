@@ -2,7 +2,7 @@
 // unit. Nothing is ever interpreted: the generated file includes
 // sqlos/runtime/sqlos_runtime.hpp and is compiled with g++ -ffreestanding
 // into the running program. Constructs outside the compiler's current
-// surface (joins, aggregates, windows, set operations, ...) are refused
+// surface (outer joins, GROUP BY, windows, set operations, ...) are refused
 // explicitly with "not yet compiled: ..." — semantics are never dropped
 // silently.
 
@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <iomanip>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -157,43 +158,64 @@ std::string indent(const std::string& code, const std::string& pad) {
 
 // --- WHERE-contract scanning (hardware tables) ------------------------------
 
-// A ColumnRef naming `column` (bare or qualified: the hardware scope has
-// exactly one relation, so any qualifier can only be that relation).
-bool refers_to(const sql::Expr* e, const std::string& column) {
-  if (e == nullptr || e->kind != K::ColumnRef || e->parts.empty()) return false;
-  return lower(e->parts.back()) == column;
+// Calls fn on every column reference of an expression that belongs to the
+// statement itself: subqueries carry their own (uncorrelated) scope, so what
+// they reference is not the statement's.
+template <typename Fn>
+void visit_columns(const sql::Expr& e, const Fn& fn) {
+  if (e.kind == K::ColumnRef) {
+    fn(e);
+    return;
+  }
+  for (const sql::ExprPtr& a : e.args) {
+    if (a) visit_columns(*a, fn);
+  }
+  if (e.operand) visit_columns(*e.operand, fn);
+  if (e.else_result) visit_columns(*e.else_result, fn);
+  for (const sql::ExprPtr& r : e.results) {
+    if (r) visit_columns(*r, fn);
+  }
 }
 
-// True when the expression contains any column reference.
-bool expr_has_column(const sql::Expr& e) {
-  if (e.kind == K::ColumnRef || e.kind == K::Star) return true;
-  for (const sql::ExprPtr& a : e.args) {
-    if (a && expr_has_column(*a)) return true;
-  }
-  if (e.operand && expr_has_column(*e.operand)) return true;
-  if (e.else_result && expr_has_column(*e.else_result)) return true;
-  for (const sql::ExprPtr& r : e.results) {
-    if (r && expr_has_column(*r)) return true;
-  }
-  return false;
-}
+// The one hardware relation of a statement: how it is called and what
+// columns it has. With other relations around, a name is the hardware's when
+// it is qualified with its key, or bare and one of its columns (the validator
+// has already rejected a bare name two relations share).
+struct HwRel {
+  std::string key;
+  std::vector<std::string> columns;
 
-// True when the expression reads `column` — but only outside subqueries,
-// which carry their own (uncorrelated) scope, so their column refs are not
-// this statement's. expr_has_column draws the same line, and for the same
-// reason: it never descends into e.subquery.
-bool refs_column(const sql::Expr& e, const std::string& column) {
-  if (e.kind == K::ColumnRef) return refers_to(&e, column);
-  for (const sql::ExprPtr& a : e.args) {
-    if (a && refs_column(*a, column)) return true;
+  bool owns(const sql::Expr& ref) const {
+    if (ref.parts.size() >= 2) {
+      return lower(ref.parts[ref.parts.size() - 2]) == key;
+    }
+    return !ref.parts.empty() &&
+           std::find(columns.begin(), columns.end(), lower(ref.parts[0])) !=
+               columns.end();
   }
-  if (e.operand && refs_column(*e.operand, column)) return true;
-  if (e.else_result && refs_column(*e.else_result, column)) return true;
-  for (const sql::ExprPtr& r : e.results) {
-    if (r && refs_column(*r, column)) return true;
+  // `e` is exactly this relation's `column`.
+  bool is(const sql::Expr* e, const std::string& column) const {
+    return e != nullptr && e->kind == K::ColumnRef && !e->parts.empty() &&
+           lower(e->parts.back()) == column && owns(*e);
   }
-  return false;
-}
+  // The expression reads this relation's `column` somewhere.
+  bool reads(const sql::Expr& e, const std::string& column) const {
+    bool found = false;
+    visit_columns(e, [&](const sql::Expr& ref) {
+      if (is(&ref, column)) found = true;
+    });
+    return found;
+  }
+  // The expression needs a row of this relation, so it cannot be what
+  // selects that row.
+  bool reads_any(const sql::Expr& e) const {
+    bool found = false;
+    visit_columns(e, [&](const sql::Expr& ref) {
+      if (owns(ref)) found = true;
+    });
+    return found;
+  }
+};
 
 void collect_conjuncts(const sql::Expr* e, std::vector<const sql::Expr*>* out) {
   if (e->kind == K::Binary && upper(e->name) == "AND" && e->args.size() == 2 &&
@@ -270,15 +292,38 @@ struct EffCol {
   std::string sys_col;
 };
 
+// One FROM relation of a planned select that is scanned by a loop.
+struct ScanLevel {
+  std::string open;  // "for (...) {"
+  std::string cond;  // what can be decided once this loop has its row
+};
+
+// How one ORDER BY item sorts.
+struct SortKey {
+  bool descending = false;
+  bool nulls_first = false;
+};
+
 // A planned select core: prologue and brackets around row emission.
 // rows holds one entry per emitted row (VALUES emits several).
 struct SelectParts {
-  std::string head;
-  std::string loop_open;
+  std::string pre;                 // evaluated once, before any row
+  std::vector<ScanLevel> levels;   // scan loops, outermost first
+  std::string head;                // the hardware access, inside the loops
   std::string cond_open;
   std::string tail;
   std::vector<std::string> names;
   std::vector<std::vector<std::string>> rows;
+
+  bool aggregate = false;  // rows[0] is emitted once, after the loops
+  std::string accumulate;  // ... and this runs for every input row
+
+  std::string buffer;          // ORDER BY: storage the rows are sorted in
+  std::vector<SortKey> keys;   // its columns after the row's own
+  std::vector<std::vector<std::string>> key_rows;  // aligned with `rows`
+
+  std::string left;  // LIMIT / OFFSET counters ("" = none)
+  std::string skip;
 };
 
 class Generator {
@@ -294,6 +339,13 @@ class Generator {
                            "module_count", "boot_time", "cr3"});
     register_boot_storage("memory_map", "sqlos::g_memory_map",
                           {"base", "length", "type"});
+    register_boot_storage("interrupt", "sqlos::g_interrupt",
+                          {"vector", "error", "address"});
+    std::vector<std::string> registers;
+    for (const Column& c : catalog_.find("cpu")->columns) {
+      registers.push_back(c.name);
+    }
+    register_boot_storage("cpu", "sqlos::g_cpu", registers);
   }
 
   CodegenResult run(const std::vector<sql::Statement>& statements);
@@ -322,9 +374,10 @@ class Generator {
   std::string do_create_view(const sql::CreateViewStatement& s);
   std::string do_drop(const sql::DropStatement& s);
   std::string do_alter(const sql::AlterTableStatement& s);
+  std::string do_create_trigger(const sql::CreateTriggerStatement& s);
 
   std::string gen_select_stmt(const sql::SelectStatement& s);
-  std::string gen_with(const sql::SelectStatement& s,
+  std::string gen_with(const sql::SelectStatement& s, const std::string& sink,
                        std::vector<std::string>* out_names = nullptr);
   std::string gen_select_core(const sql::SelectStatement& s, const Scope& outer,
                               const std::string& sink,
@@ -337,6 +390,8 @@ class Generator {
   SelectParts plan_select(const sql::SelectStatement& s, const Scope& outer,
                           const Binding* preset);
   static std::string render(const SelectParts& p, const std::string& sink);
+  void plan_tail(const sql::SelectStatement& s, const Scope& sc,
+                 SelectParts* p);
 
   std::string gen_insert(const sql::InsertStatement& s);
   std::string gen_update(const sql::UpdateStatement& s);
@@ -347,7 +402,18 @@ class Generator {
   std::string gen_binary(const sql::Expr& e, const Scope& sc);
   std::string gen_case(const sql::Expr& e, const Scope& sc);
   std::string gen_call(const sql::Expr& e, const Scope& sc);
+  std::string gen_aggregate(const sql::Expr& e, const Scope& sc);
+  std::string gen_scalar_subquery(const sql::Expr& e, const Scope& sc);
   std::string resolve_column(const sql::Expr& e, const Scope& sc);
+
+  // The binding a column reference belongs to; -1: none (NEW, or unknown).
+  static int binding_of(const sql::Expr& ref, const Scope& sc);
+  // The last of the scope's bindings an expression needs; -1: it needs none.
+  static int last_binding(const sql::Expr& e, const Scope& sc);
+  // The subquery reads something that can differ from one read to the next.
+  bool reads_hardware(const sql::SelectStatement& s) const;
+  bool reads_hardware(const sql::Expr& e) const;
+  bool reads_hardware(const sql::TableRef& r) const;
 
   // --- shared building blocks ----------------------------------------------
   // AND-folds the conjuncts and wraps them in truth(); "" for an empty list.
@@ -363,12 +429,13 @@ class Generator {
     const sql::Expr* high = nullptr;
     std::vector<const sql::Expr*> rest;
   };
-  HwContract extract_contract(const sql::Expr* where, const std::string& column,
-                              bool allow_between);
+  HwContract extract_contract(const sql::Expr* where, const HwRel& rel,
+                              const std::string& column, bool allow_between);
   // The same search over an already-split conjunct list, so a statement's
   // contracts can be peeled off one after another (port, then wait).
   HwContract extract_contract(const std::vector<const sql::Expr*>& all,
-                              const std::string& column, bool allow_between);
+                              const HwRel& rel, const std::string& column,
+                              bool allow_between);
 
   // Emits one appended row for a user table (cells -> fields, NOT NULL traps).
   std::string store_row_code(const std::string& storage,
@@ -394,6 +461,41 @@ class Generator {
   std::set<std::string> storage_names_;
   std::vector<std::pair<std::string, int>> worklists_;  // var, nfields
   std::vector<std::string> bodies_;
+
+  // Where a scalar subquery of the statement being generated is evaluated
+  // once, before its rows (null: in place). Besides being cheaper, this is
+  // what keeps a statement from seeing its own changes.
+  std::string* hoist_ = nullptr;
+
+  // The query whose select list is being generated, when it aggregates.
+  struct AggregateContext {
+    std::string declare;     // one Agg for each call
+    std::string accumulate;  // run for every input row
+  };
+  AggregateContext* aggregate_ = nullptr;
+
+  struct Trigger {
+    std::string when;                // "" = always
+    std::vector<std::string> steps;  // one function body each
+  };
+  std::vector<Trigger> triggers_;
+  bool in_trigger_ = false;
+};
+
+// Sets a variable for as long as it lives.
+template <typename T>
+class Scoped {
+ public:
+  Scoped(T* variable, T value) : variable_(variable), saved_(*variable) {
+    *variable = value;
+  }
+  ~Scoped() { *variable_ = saved_; }
+  Scoped(const Scoped&) = delete;
+  Scoped& operator=(const Scoped&) = delete;
+
+ private:
+  T* variable_;
+  T saved_;
 };
 
 // ------------------------------------------------------------- entry point ---
@@ -659,7 +761,100 @@ std::string Generator::do_alter(const sql::AlterTableStatement& s) {
   return "";
 }
 
+std::string Generator::do_create_trigger(
+    const sql::CreateTriggerStatement& s) {
+  const Table* t = catalog_.find(s.table);
+  if (t == nullptr) internal("unknown table " + q(s.table));
+  if (t->sys != SystemClass::Interrupt) {
+    refuse("trigger on table " + q(t->name) + " (only on 'interrupt')");
+  }
+  Trigger trigger;
+  const Scoped<bool> in_trigger(&in_trigger_, true);
+  if (s.when) trigger.when = "sqlos::truth(" + gen_expr(*s.when, Scope{}) + ")";
+  for (const sql::TriggerStep& step : s.body) {
+    pos_ = SourcePos{step.line, step.column};
+    id_ = 0;
+    trigger.steps.push_back(std::visit(
+        [&](const auto& statement) {
+          return gen_statement(sql::Statement(statement));
+        },
+        step.statement));
+  }
+  triggers_.push_back(std::move(trigger));
+  return "";
+}
+
 // ------------------------------------------------------------ SELECT --------
+
+int Generator::binding_of(const sql::Expr& ref, const Scope& sc) {
+  const std::string name = lower(ref.parts.back());
+  for (std::size_t i = 0; i < sc.bindings.size(); ++i) {
+    const Binding& b = sc.bindings[i];
+    if (ref.parts.size() >= 2) {
+      if (b.key == lower(ref.parts[ref.parts.size() - 2])) {
+        return static_cast<int>(i);
+      }
+      continue;
+    }
+    for (const auto& col : b.cols) {
+      if (col.first == name) return static_cast<int>(i);
+    }
+  }
+  return -1;
+}
+
+int Generator::last_binding(const sql::Expr& e, const Scope& sc) {
+  int last = -1;
+  visit_columns(e, [&](const sql::Expr& ref) {
+    last = std::max(last, binding_of(ref, sc));
+  });
+  return last;
+}
+
+bool Generator::reads_hardware(const sql::TableRef& r) const {
+  if (r.kind == sql::TableRef::Kind::Join) {
+    return (r.left && reads_hardware(*r.left)) ||
+           (r.right && reads_hardware(*r.right)) ||
+           (r.on && reads_hardware(*r.on));
+  }
+  if (r.subquery) return reads_hardware(*r.subquery);
+  const Table* t = catalog_.find(r.name);
+  return t != nullptr &&
+         (t->sys == SystemClass::IoRead || t->sys == SystemClass::Memory ||
+          t->sys == SystemClass::Phys);
+}
+
+bool Generator::reads_hardware(const sql::Expr& e) const {
+  if (e.subquery && reads_hardware(*e.subquery)) return true;
+  for (const sql::ExprPtr& a : e.args) {
+    if (a && reads_hardware(*a)) return true;
+  }
+  for (const sql::ExprPtr& r : e.results) {
+    if (r && reads_hardware(*r)) return true;
+  }
+  return (e.operand && reads_hardware(*e.operand)) ||
+         (e.else_result && reads_hardware(*e.else_result));
+}
+
+bool Generator::reads_hardware(const sql::SelectStatement& s) const {
+  for (const sql::TableRef& r : s.from) {
+    if (reads_hardware(r)) return true;
+  }
+  for (const sql::SelectItem& item : s.columns) {
+    if (reads_hardware(item.expr)) return true;
+  }
+  for (const std::vector<sql::Expr>& row : s.value_rows) {
+    for (const sql::Expr& e : row) {
+      if (reads_hardware(e)) return true;
+    }
+  }
+  for (const sql::OrderByItem& item : s.order_by) {
+    if (reads_hardware(item.expr)) return true;
+  }
+  return (s.where && reads_hardware(*s.where)) ||
+         (s.limit && reads_hardware(*s.limit)) ||
+         (s.offset && reads_hardware(*s.offset));
+}
 
 std::string Generator::gen_statement(const sql::Statement& s) {
   if (const auto* p = std::get_if<sql::SelectStatement>(&s)) {
@@ -688,6 +883,9 @@ std::string Generator::gen_statement(const sql::Statement& s) {
   if (std::get_if<sql::TransactionStatement>(&s)) {
     refuse("transaction control");
   }
+  if (const auto* p = std::get_if<sql::CreateTriggerStatement>(&s)) {
+    return do_create_trigger(*p);
+  }
   internal("unknown statement kind");
 }
 
@@ -695,7 +893,7 @@ std::string Generator::gen_select_stmt(const sql::SelectStatement& s) {
   std::vector<std::string> names;
   std::string body;
   if (!s.with.empty()) {
-    body = gen_with(s, &names);
+    body = gen_with(s, "sink", &names);
   } else {
     body = gen_select_core(s, Scope{}, "sink", nullptr, &names);
   }
@@ -740,11 +938,15 @@ std::string Generator::gen_select_core(const sql::SelectStatement& s,
 }
 
 std::string Generator::render(const SelectParts& p, const std::string& sink) {
-  std::string code = p.head;
-  if (!p.loop_open.empty()) code += p.loop_open;
-  if (!p.cond_open.empty()) code += p.cond_open;
-  for (const std::vector<std::string>& row : p.rows) {
+  // Hands one finished row to the sink, if LIMIT and OFFSET let it through.
+  const auto emit = [&](const std::vector<std::string>& row) {
+    std::string code;
+    if (!p.left.empty()) {
+      code += "if (" + p.skip + " > 0) {\n  --" + p.skip + ";\n} else if (" +
+              p.left + " > 0) ";
+    }
     code += "{\n";
+    if (!p.left.empty()) code += "  --" + p.left + ";\n";
     code += "  sqlos::Row row_;\n";
     code += "  row_.count = " + std::to_string(row.size()) + ";\n";
     for (std::size_t k = 0; k < row.size(); ++k) {
@@ -752,10 +954,77 @@ std::string Generator::render(const SelectParts& p, const std::string& sink) {
     }
     code += "  " + sink + ".fn(" + sink + ".ctx, &row_);\n";
     code += "}\n";
+    return code;
+  };
+  // ORDER BY: the row and its keys wait in the buffer instead.
+  const auto collect = [&](const std::vector<std::string>& row,
+                           const std::vector<std::string>& keys) {
+    const std::string& b = p.buffer;
+    std::string code = "if (" + b + ".count >= SQLOS_TABLE_CAP) sqlos::trap();\n";
+    std::size_t field = 0;
+    for (const std::vector<std::string>* cells : {&row, &keys}) {
+      for (const std::string& cell : *cells) {
+        code += b + ".c" + std::to_string(field++) + "[" + b + ".count] = " +
+                cell + ";\n";
+      }
+    }
+    return code + "++" + b + ".count;\n";
+  };
+
+  std::string code;
+  if (!p.pre.empty()) code += "{\n" + p.pre;
+  if (!p.buffer.empty()) code += p.buffer + ".count = 0;\n";
+  std::string closers;
+  for (const ScanLevel& level : p.levels) {
+    code += level.open;
+    closers += "}\n";
+    if (!level.cond.empty()) {
+      code += "if (" + level.cond + ") {\n";
+      closers += "}\n";
+    }
+  }
+  code += p.head;
+  if (!p.cond_open.empty()) code += p.cond_open;
+  if (p.aggregate) {
+    code += p.accumulate;
+  } else {
+    for (std::size_t i = 0; i < p.rows.size(); ++i) {
+      code += p.buffer.empty() ? emit(p.rows[i])
+                               : collect(p.rows[i], p.key_rows[i]);
+    }
   }
   if (!p.cond_open.empty()) code += "}\n";
-  if (!p.loop_open.empty()) code += "}\n";
   code += p.tail;
+  code += closers;
+  if (p.aggregate) code += emit(p.rows[0]);
+  if (!p.buffer.empty()) {
+    const std::string& b = p.buffer;
+    const std::size_t width = p.rows[0].size();
+    code += "{\n";
+    code += "  static sqlos::u32 order_[SQLOS_TABLE_CAP];\n";
+    code += "  static sqlos::u32 scratch_[SQLOS_TABLE_CAP];\n";
+    code += "  sqlos::sort_rows(order_, scratch_, " + b +
+            ".count, [](sqlos::u32 a_, sqlos::u32 b_) {\n";
+    code += "    sqlos::i32 c_ = 0;\n";
+    for (std::size_t k = 0; k < p.keys.size(); ++k) {
+      const std::string field = b + ".c" + std::to_string(width + k);
+      code += "    c_ = sqlos::order_cmp(" + field + "[a_], " + field +
+              "[b_], " + bool_lit(p.keys[k].descending) + ", " +
+              bool_lit(p.keys[k].nulls_first) + ");\n";
+      code += "    if (c_ != 0) return c_ < 0;\n";
+    }
+    code += "    return false;\n";
+    code += "  });\n";
+    code += "  for (sqlos::u32 k_ = 0; k_ < " + b + ".count; ++k_) {\n";
+    std::vector<std::string> cells;
+    for (std::size_t k = 0; k < width; ++k) {
+      cells.push_back(b + ".c" + std::to_string(k) + "[order_[k_]]");
+    }
+    code += indent(emit(cells), "    ");
+    code += "  }\n";
+    code += "}\n";
+  }
+  if (!p.pre.empty()) code += "}\n";
   return code;
 }
 
@@ -771,31 +1040,31 @@ std::string Generator::cond_code(const std::vector<const sql::Expr*>& conj,
 }
 
 Generator::HwContract Generator::extract_contract(const sql::Expr* where,
+                                                  const HwRel& rel,
                                                   const std::string& column,
                                                   bool allow_between) {
   HwContract c;
   if (where == nullptr) return c;
   std::vector<const sql::Expr*> all;
   collect_conjuncts(where, &all);
-  return extract_contract(all, column, allow_between);
+  return extract_contract(all, rel, column, allow_between);
 }
 
 Generator::HwContract Generator::extract_contract(
-    const std::vector<const sql::Expr*>& all, const std::string& column,
-    bool allow_between) {
+    const std::vector<const sql::Expr*>& all, const HwRel& rel,
+    const std::string& column, bool allow_between) {
   HwContract c;
 
-  // Pass 1: column = expr / expr = column with a column-free other side
-  // (the hardware locals do not exist yet while the contract is evaluated).
+  // Pass 1: column = expr / expr = column, where the other side needs no row
+  // of the same relation (the hardware locals do not exist yet while the
+  // contract is evaluated; those of the loops around it do).
   for (const sql::Expr* e : all) {
     if (e->kind != K::Binary || e->name != "=" || e->args.size() != 2) continue;
     const sql::Expr* other = nullptr;
-    if (refers_to(e->args[0].get(), column) &&
-        !refers_to(e->args[1].get(), column)) {
-      if (!expr_has_column(*e->args[1])) other = e->args[1].get();
-    } else if (refers_to(e->args[1].get(), column) &&
-               !refers_to(e->args[0].get(), column)) {
-      if (!expr_has_column(*e->args[0])) other = e->args[0].get();
+    if (rel.is(e->args[0].get(), column)) {
+      if (!rel.reads_any(*e->args[1])) other = e->args[1].get();
+    } else if (rel.is(e->args[1].get(), column)) {
+      if (!rel.reads_any(*e->args[0])) other = e->args[0].get();
     }
     if (other == nullptr) continue;
     c.found = true;
@@ -810,8 +1079,8 @@ Generator::HwContract Generator::extract_contract(
   if (allow_between) {
     for (const sql::Expr* e : all) {
       if (e->kind != K::Between || e->negated || e->args.size() < 3) continue;
-      if (!refers_to(e->args[0].get(), column)) continue;
-      if (expr_has_column(*e->args[1]) || expr_has_column(*e->args[2])) continue;
+      if (!rel.is(e->args[0].get(), column)) continue;
+      if (rel.reads_any(*e->args[1]) || rel.reads_any(*e->args[2])) continue;
       c.found = true;
       c.low = e->args[1].get();
       c.high = e->args[2].get();
@@ -828,6 +1097,50 @@ Generator::HwContract Generator::extract_contract(
   return c;
 }
 
+// The tables of a FROM clause in source order, and the conditions of its
+// inner joins, which are WHERE conditions written elsewhere.
+void flatten_from(const sql::TableRef& r,
+                  std::vector<const sql::TableRef*>* tables,
+                  std::vector<const sql::Expr*>* conditions,
+                  std::string* unsupported) {
+  if (r.kind != sql::TableRef::Kind::Join) {
+    tables->push_back(&r);
+    return;
+  }
+  const std::string type = upper(r.join_type);
+  for (const char* outer : {"LEFT", "RIGHT", "FULL"}) {
+    if (type.find(outer) != std::string::npos) {
+      *unsupported = std::string(outer) + " JOIN";
+    }
+  }
+  if (r.natural) *unsupported = "NATURAL JOIN";
+  if (!r.using_columns.empty()) *unsupported = "JOIN ... USING";
+  if (r.left) flatten_from(*r.left, tables, conditions, unsupported);
+  if (r.right) flatten_from(*r.right, tables, conditions, unsupported);
+  if (r.on) collect_conjuncts(r.on.get(), conditions);
+}
+
+bool is_aggregate_name(const std::string& fn) {
+  return fn == "count" || fn == "sum" || fn == "avg" || fn == "min" ||
+         fn == "max";
+}
+
+// The expression calls an aggregate of its own query (not of a subquery's).
+bool has_aggregate(const sql::Expr& e) {
+  if (e.kind == K::FunctionCall && !e.parts.empty() && e.over == nullptr &&
+      is_aggregate_name(lower(e.parts.back()))) {
+    return true;
+  }
+  for (const sql::ExprPtr& a : e.args) {
+    if (a && has_aggregate(*a)) return true;
+  }
+  for (const sql::ExprPtr& r : e.results) {
+    if (r && has_aggregate(*r)) return true;
+  }
+  return (e.operand && has_aggregate(*e.operand)) ||
+         (e.else_result && has_aggregate(*e.else_result));
+}
+
 SelectParts Generator::plan_select(const sql::SelectStatement& s,
                                    const Scope& outer, const Binding* preset) {
   SelectParts p;
@@ -838,79 +1151,98 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
   if (s.group_all || s.group_distinct || !s.group_by.empty()) refuse("GROUP BY");
   if (s.having) refuse("HAVING");
   if (!s.set_op.empty()) refuse("set operation " + s.set_op);
-  if (!s.order_by.empty()) refuse("ORDER BY");
-  if (s.limit || s.limit_all) refuse("LIMIT");
-  if (s.offset) refuse("OFFSET");
+  if (preset != nullptr) {
+    // They would apply to each step, not to the whole recursion.
+    if (!s.order_by.empty()) refuse("ORDER BY in a recursive term");
+    if (s.limit || s.offset) refuse("LIMIT in a recursive term");
+  }
+
+  // This query's subqueries are evaluated in its own prologue, and an
+  // aggregate around it is not its business.
+  const Scoped<std::string*> hoist(&hoist_, &p.pre);
+  const Scoped<AggregateContext*> no_aggregate(&aggregate_, nullptr);
 
   Scope sc = outer;
 
-  enum class Sk { None, Scan, IoRead, Memory };
-  Sk sk = Sk::None;
-  std::string scan_var;
-  std::string scan_loop;
+  enum class Hw { None, IoRead, Memory };
+  Hw hw = Hw::None;
+  int hw_binding = -1;  // its index among sc.bindings
+  HwRel hw_rel;
   const Table* sys_table = nullptr;
   std::string mem_img;
   std::string mem_addr_fn = "sqlos::mem_addr";
   std::string mem_load;  // empty: byte image via mem_img[mem_idx(...)]
-  std::string src_key;
+
+  std::vector<const sql::Expr*> conditions;
+  std::vector<int> level_of;  // binding -> its loop in p.levels (-1: none)
+
+  // The row count is taken once: INSERT INTO t SELECT ... FROM t must not
+  // walk into the rows it is adding.
+  const auto scan = [&](const std::string& storage, const std::string& loop) {
+    const std::string end = "n" + loop;
+    level_of.push_back(static_cast<int>(p.levels.size()));
+    p.levels.push_back({"for (sqlos::u32 " + loop + " = 0, " + end + " = " +
+                            storage + ".count; " + loop + " < " + end + "; ++" +
+                            loop + ") {\n",
+                        ""});
+  };
 
   if (preset != nullptr) {
     // Recursive term: rows come from the enclosing worklist loop.
     if (s.from.size() != 1) internal("recursive term without a FROM clause");
     sc.bindings.push_back(*preset);
-    src_key = preset->key;
-    sk = Sk::Scan;
-  } else if (!s.from.empty()) {
-    if (s.from.size() > 1) refuse("multiple FROM items (joins)");
-    const sql::TableRef& r = s.from[0];
-    if (r.kind == sql::TableRef::Kind::Join) refuse("JOIN");
-    if (r.kind == sql::TableRef::Kind::Subquery) refuse("subquery in FROM");
-    if (r.kind == sql::TableRef::Kind::TableFunction) {
-      refuse("table function in FROM");
+    level_of.push_back(-1);
+  } else {
+    std::vector<const sql::TableRef*> tables;
+    std::string unsupported;
+    for (const sql::TableRef& r : s.from) {
+      flatten_from(r, &tables, &conditions, &unsupported);
     }
-    src_key = lower(r.alias.empty() ? r.name : r.alias);
+    if (!unsupported.empty()) refuse(unsupported);
 
-    bool from_cte = false;
-    for (const CteInfo& c : outer.ctes) {
-      if (c.key != src_key) continue;
+    for (const sql::TableRef* table : tables) {
+      const sql::TableRef& r = *table;
+      if (r.kind == sql::TableRef::Kind::Subquery) refuse("subquery in FROM");
+      if (r.kind == sql::TableRef::Kind::TableFunction) {
+        refuse("table function in FROM");
+      }
       Binding b;
-      b.key = src_key;
-      const std::string loop = "i" + std::to_string(next_id()) + "_";
-      for (const ColInfo& col : c.cols) {
-        b.cols.push_back(
-            {col.name, ColSrc{true, c.storage, col.idx, "", loop}});
-      }
-      sc.bindings.push_back(std::move(b));
-      scan_var = c.storage;
-      scan_loop = loop;
-      sk = Sk::Scan;
-      from_cte = true;
-      break;
-    }
+      b.key = lower(r.alias.empty() ? r.name : r.alias);
 
-    if (!from_cte) {
-      const Table* t = catalog_.find(r.name);
-      if (t == nullptr) internal("table " + q(r.name) + " not in catalog");
-      if (t->kind == TableKind::View) {
+      const CteInfo* cte = nullptr;
+      for (const CteInfo& c : outer.ctes) {
+        if (c.key == lower(r.name)) cte = &c;
+      }
+      const Table* t = cte != nullptr ? nullptr : catalog_.find(r.name);
+      if (cte != nullptr) {
+        const std::string loop = "i" + std::to_string(next_id()) + "_";
+        for (const ColInfo& col : cte->cols) {
+          b.cols.push_back(
+              {col.name, ColSrc{true, cte->storage, col.idx, "", loop}});
+        }
+        scan(cte->storage, loop);
+      } else if (t == nullptr) {
+        internal("table " + q(r.name) + " not in catalog");
+      } else if (t->kind == TableKind::View) {
         refuse("SELECT from view " + q(t->name));
-      }
-      if (t->sys == SystemClass::IoWrite || t->sys == SystemClass::Cr3Write) {
+      } else if (t->sys == SystemClass::IoWrite ||
+                 t->sys == SystemClass::Cr3Write) {
         internal(q(t->name) + " accepts INSERT only");
-      }
-      if (t->sys == SystemClass::IoRead) {
-        sk = Sk::IoRead;
-        sys_table = t;
-        Binding b;
-        b.key = src_key;
-        b.cols.push_back({"port", ColSrc{false, "", -1, "v_port", ""}});
-        b.cols.push_back({"value", ColSrc{false, "", -1, "v_value", ""}});
-        b.cols.push_back({"wait", ColSrc{false, "", -1, "v_wait", ""}});
-        sc.bindings.push_back(std::move(b));
-      } else if (t->sys == SystemClass::Memory ||
+      } else if (t->sys == SystemClass::IoRead ||
+                 t->sys == SystemClass::Memory ||
                  t->sys == SystemClass::Phys) {
-        sk = Sk::Memory;
+        if (hw != Hw::None) refuse("JOIN of two hardware tables");
         sys_table = t;
-        {
+        hw_binding = static_cast<int>(sc.bindings.size());
+        level_of.push_back(-1);
+        hw_rel.key = b.key;
+        if (t->sys == SystemClass::IoRead) {
+          hw = Hw::IoRead;
+          b.cols.push_back({"port", ColSrc{false, "", -1, "v_port", ""}});
+          b.cols.push_back({"value", ColSrc{false, "", -1, "v_value", ""}});
+          b.cols.push_back({"wait", ColSrc{false, "", -1, "v_wait", ""}});
+        } else {
+          hw = Hw::Memory;
           const std::string tn = lower(t->name);
           if (tn == "phys") {
             mem_addr_fn = "sqlos::phys_addr";
@@ -922,62 +1254,70 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
             mem_img = tn == "volatile_memory" ? "sqlos::g_volatile_memory"
                                               : "sqlos::g_memory";
           }
+          b.cols.push_back({"address", ColSrc{false, "", -1, "v_addr", ""}});
+          b.cols.push_back({"value", ColSrc{false, "", -1, "v_value", ""}});
         }
-        Binding b;
-        b.key = src_key;
-        b.cols.push_back({"address", ColSrc{false, "", -1, "v_addr", ""}});
-        b.cols.push_back({"value", ColSrc{false, "", -1, "v_value", ""}});
-        sc.bindings.push_back(std::move(b));
+        for (const auto& col : b.cols) hw_rel.columns.push_back(col.first);
       } else {
         const TableCG* cg = cg_for(t->name);
         if (cg == nullptr) internal("no storage for " + q(t->name));
-        Binding b;
-        b.key = src_key;
         const std::string loop = "i" + std::to_string(next_id()) + "_";
         for (const ColInfo& col : cg->columns) {
           b.cols.push_back(
               {col.name, ColSrc{true, cg->storage, col.idx, "", loop}});
         }
-        sc.bindings.push_back(std::move(b));
-        scan_var = cg->storage;
-        scan_loop = loop;
-        sk = Sk::Scan;
+        scan(cg->storage, loop);
       }
-    }
 
-    // FROM x AS y (a, b) renames the visible column names positionally.
-    if (!r.column_aliases.empty() && !sc.bindings.empty()) {
-      Binding& b = sc.bindings.back();
+      // FROM x AS y (a, b) renames the visible column names positionally.
       for (std::size_t k = 0;
            k < r.column_aliases.size() && k < b.cols.size(); ++k) {
         b.cols[k].first = lower(r.column_aliases[k]);
       }
+      sc.bindings.push_back(std::move(b));
     }
   }
 
   // --- WHERE ---------------------------------------------------------------
+  // Every condition is tested at the outermost loop that has all it needs:
+  // a join then skips a whole inner scan instead of filtering its rows. What
+  // needs the hardware row, or no row at all, stays innermost.
+  if (s.where) collect_conjuncts(s.where.get(), &conditions);
+  std::vector<std::vector<const sql::Expr*>> at_level(p.levels.size());
+  std::vector<const sql::Expr*> conj;
+  for (const sql::Expr* e : conditions) {
+    int level = -1;
+    bool innermost = p.levels.empty();
+    bool any = false;
+    visit_columns(*e, [&](const sql::Expr& ref) {
+      const int b = binding_of(ref, sc);
+      if (b < 0) return;
+      any = true;
+      if (b == hw_binding) innermost = true;
+      else level = std::max(level, level_of[static_cast<std::size_t>(b)]);
+    });
+    if (!any && hw != Hw::None) innermost = true;
+    if (innermost) conj.push_back(e);
+    else at_level[static_cast<std::size_t>(std::max(level, 0))].push_back(e);
+  }
+  for (std::size_t i = 0; i < at_level.size(); ++i) {
+    p.levels[i].cond = cond_code(at_level[i], sc);
+  }
+
   std::string cond;
-  if (sk == Sk::IoRead) {
-    std::vector<const sql::Expr*> conj;
-    if (s.where) collect_conjuncts(s.where.get(), &conj);
-    const HwContract c = extract_contract(conj, "port", false);
+  if (hw == Hw::IoRead) {
+    const HwContract c = extract_contract(conj, hw_rel, "port", false);
     if (!c.found || c.value == nullptr) {
-      refuse("io read tables support only WHERE port = <expr>");
-    }
-    if (expr_has_column(*c.value)) {
       refuse("io read tables support only WHERE port = <expr>");
     }
     // The optional second contract: `wait = <expr>`, how many milliseconds
     // this read keeps re-reading its port while the rest of the WHERE holds
     // false. Absent, it is 0 — the single attempt a read has always made.
-    const HwContract wc = extract_contract(c.rest, "wait", false);
+    const HwContract wc = extract_contract(c.rest, hw_rel, "wait", false);
     for (const sql::Expr* e : wc.rest) {
-      if (refs_column(*e, "wait")) {
+      if (hw_rel.reads(*e, "wait")) {
         refuse("io read tables support only WHERE wait = <expr>");
       }
-    }
-    if (wc.value != nullptr && expr_has_column(*wc.value)) {
-      refuse("io read tables support only WHERE wait = <expr>");
     }
     // Split what is left: a conjunct that reads `value` can only be checked
     // after the read that produces `value`, everything else is the readiness
@@ -986,7 +1326,7 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
     std::vector<const sql::Expr*> pre;
     std::vector<const sql::Expr*> post;
     for (const sql::Expr* e : wc.rest) {
-      (refs_column(*e, "value") ? post : pre).push_back(e);
+      (hw_rel.reads(*e, "value") ? post : pre).push_back(e);
     }
 
     const std::string pe = gen_expr(*c.value, sc);
@@ -1022,11 +1362,11 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
              "  }\n"
              "}\n";
     cond = cond_code(post, sc);
-  } else if (sk == Sk::Memory) {
+  } else if (hw == Hw::Memory) {
     // phys is a qword table: its rows are the 8-aligned addresses, so a
     // range form has no meaningful stepping — only the = form compiles.
     const bool qword = sys_table->sys == SystemClass::Phys;
-    const HwContract c = extract_contract(s.where.get(), "address", !qword);
+    const HwContract c = extract_contract(conj, hw_rel, "address", !qword);
     const std::string contract_msg =
         qword ? "phys tables support only WHERE address = <expr>"
               : std::string("memory tables support only WHERE address = "
@@ -1041,7 +1381,6 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
              "[sqlos::mem_idx(" + av + ")])";
     };
     if (c.value != nullptr) {
-      if (expr_has_column(*c.value)) refuse(contract_msg);
       p.head += "{\n";
       p.head += "  sqlos::Value va_ = " + gen_expr(*c.value, sc) + ";\n";
       p.head += "  if (!va_.is_null()) {\n";
@@ -1064,14 +1403,10 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
       p.tail = "    }\n  }\n}\n";
     }
     cond = cond_code(c.rest, sc);
-  } else if (s.where) {
-    cond = cond_code({s.where.get()}, sc);
+  } else {
+    cond = cond_code(conj, sc);
   }
 
-  if (sk == Sk::Scan && preset == nullptr) {
-    p.loop_open = "for (sqlos::u32 " + scan_loop + " = 0; " + scan_loop +
-                  " < " + scan_var + ".count; ++" + scan_loop + ") {\n";
-  }
   if (!cond.empty()) p.cond_open = "if (" + cond + ") {\n";
 
   // --- select list ----------------------------------------------------------
@@ -1088,7 +1423,17 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
       if (cells.size() > 64) refuse("rows with more than 64 columns");
       p.rows.push_back(std::move(cells));
     }
+    plan_tail(s, sc, &p);
     return p;
+  }
+
+  AggregateContext aggregate;
+  for (const sql::SelectItem& item : s.columns) {
+    if (has_aggregate(item.expr)) p.aggregate = true;
+  }
+  if (p.aggregate) {
+    if (preset != nullptr) refuse("aggregate in a recursive term");
+    aggregate_ = &aggregate;  // undone with `no_aggregate`
   }
 
   std::vector<std::string> cells;
@@ -1099,31 +1444,102 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
       cells.push_back(gen_expr(e, sc));
       continue;
     }
-    const Binding* b = nullptr;
-    if (e.parts.empty()) {
-      if (sc.bindings.empty()) internal("asterisk without a FROM clause");
-      b = &sc.bindings[0];
-    } else {
-      const std::string qual = lower(e.parts[0]);
-      for (const Binding& bb : sc.bindings) {
-        if (bb.key == qual) {
-          b = &bb;
-          break;
-        }
+    if (p.aggregate) refuse("'*' next to an aggregate function (GROUP BY)");
+    if (sc.bindings.empty()) internal("asterisk without a FROM clause");
+    const std::string qual = e.parts.empty() ? "" : lower(e.parts[0]);
+    bool found = false;
+    for (const Binding& b : sc.bindings) {
+      if (!qual.empty() && b.key != qual) continue;
+      found = true;
+      for (const auto& col : b.cols) {
+        p.names.push_back(col.first);
+        cells.push_back(col_code(col.second));
       }
-      if (b == nullptr) internal("unknown table " + q(e.parts[0]) + " for '*'");
     }
-    for (const auto& col : b->cols) {
-      p.names.push_back(col.first);
-      cells.push_back(col_code(col.second));
-    }
+    if (!found) internal("unknown table " + q(e.parts[0]) + " for '*'");
   }
   if (cells.size() > 64) refuse("rows with more than 64 columns");
   p.rows.push_back(std::move(cells));
+  aggregate_ = nullptr;
+  p.pre += aggregate.declare;
+  p.accumulate = aggregate.accumulate;
+  plan_tail(s, sc, &p);
   return p;
 }
 
+// ORDER BY, LIMIT and OFFSET. The rows are already planned: the keys that
+// name one of their columns take it from there.
+void Generator::plan_tail(const sql::SelectStatement& s, const Scope& sc,
+                          SelectParts* p) {
+  if (!s.order_by.empty()) {
+    if (p->aggregate) refuse("ORDER BY with an aggregate function");
+    p->key_rows.resize(p->rows.size());
+    for (const sql::OrderByItem& item : s.order_by) {
+      SortKey key;
+      key.descending = item.descending;
+      // PostgreSQL's default: NULL sorts as if larger than every value.
+      const std::string nulls = upper(item.nulls);
+      key.nulls_first = nulls.empty() ? item.descending : nulls == "FIRST";
+      p->keys.push_back(key);
+
+      // A position, an output column's name, or an expression over the input.
+      // Input columns win over aliases, as in the validator.
+      int position = -1;
+      const sql::Expr& e = item.expr;
+      if (e.kind == K::Literal && std::holds_alternative<long long>(e.literal)) {
+        position = static_cast<int>(std::get<long long>(e.literal)) - 1;
+      } else if (e.kind == K::ColumnRef && e.parts.size() == 1 &&
+                 binding_of(e, sc) < 0) {
+        for (std::size_t i = 0; i < p->names.size() && position < 0; ++i) {
+          if (lower(p->names[i]) == lower(e.parts[0])) {
+            position = static_cast<int>(i);
+          }
+        }
+      }
+      if (position >= static_cast<int>(p->names.size())) {
+        internal("ORDER BY position out of range");
+      }
+      if (position < 0) {
+        if (s.is_values) refuse("ORDER BY expression with VALUES");
+        // An alias is only visible as a whole key, not inside a larger one.
+        visit_columns(e, [&](const sql::Expr& ref) {
+          if (binding_of(ref, sc) < 0 &&
+              !(in_trigger_ && ref.parts.size() >= 2)) {
+            refuse("ORDER BY expression over the output column " +
+                   q(join_dot(ref.parts)));
+          }
+        });
+      }
+      for (std::size_t row = 0; row < p->rows.size(); ++row) {
+        p->key_rows[row].push_back(
+            position >= 0 ? p->rows[row][static_cast<std::size_t>(position)]
+                          : gen_expr(e, sc));
+      }
+    }
+    p->buffer = make_storage("o" + std::to_string(stmt_index_));
+    worklists_.push_back(
+        {p->buffer, static_cast<int>(p->rows[0].size() + p->keys.size())});
+  }
+
+  if (s.limit || s.offset) {
+    const std::string id = std::to_string(next_id());
+    p->left = "left" + id + "_";
+    p->skip = "skip" + id + "_";
+    // No row is in sight yet, so neither may use one.
+    const auto count = [&](const sql::ExprPtr& e, const char* none) {
+      return "sqlos::row_count_arg(" +
+             (e ? gen_expr(*e, Scope{{}, sc.ctes}) : "sqlos::Value::null()") +
+             ", " + none + ");\n";
+    };
+    const std::string left = count(s.limit, "sqlos::kI64Max");
+    const std::string skip = count(s.offset, "0");
+    p->pre += "sqlos::i64 " + p->left + " = " + left;
+    p->pre += "sqlos::i64 " + p->skip + " = " + skip;
+  }
+}
+
 std::string Generator::gen_with(const sql::SelectStatement& s,
+                                const std::string& sink,
                                 std::vector<std::string>* out_names) {
   if (s.with.size() > 1) refuse("multiple CTEs");
   const sql::CommonTableExpr& cte = s.with[0];
@@ -1138,6 +1554,9 @@ std::string Generator::gen_with(const sql::SelectStatement& s,
         inner.set_right == nullptr) {
       refuse("recursive CTE written without UNION ALL");
     }
+    // These belong to the recursion as a whole, which neither side is.
+    if (!inner.order_by.empty()) refuse("ORDER BY on a recursive CTE");
+    if (inner.limit || inner.offset) refuse("LIMIT on a recursive CTE");
     anchor = inner.set_left.get();
     term = inner.set_right.get();
   }
@@ -1176,6 +1595,7 @@ std::string Generator::gen_with(const sql::SelectStatement& s,
   append += "++" + var + ".count;\n";
 
   std::string code;
+  code += var + ".count = 0;\n";  // a trigger comes here more than once
   code += "{\n";
   code += "  sqlos::Sink " + app + ";\n";
   code += "  " + app + ".fn = [](void* c_, const sqlos::Row* r_) {\n";
@@ -1233,7 +1653,7 @@ std::string Generator::gen_with(const sql::SelectStatement& s,
   outer_s.with.clear();
   const SelectParts outer_parts = plan_select(outer_s, out, nullptr);
   if (out_names != nullptr) *out_names = outer_parts.names;
-  code += render(outer_parts, "sink");
+  code += render(outer_parts, sink);
   return code;
 }
 
@@ -1249,7 +1669,8 @@ std::string Generator::store_row_code(const std::string& storage,
   for (std::size_t k = 0; k < eff.size(); ++k) {
     const std::string slot = storage + ".c" + std::to_string(eff[k].field) +
                              "[" + storage + ".count]";
-    c += slot + " = " + cells[k] + ";\n";
+    c += slot + " = " +
+         (in_trigger_ ? "sqlos::keep(" + cells[k] + ")" : cells[k]) + ";\n";
     if (eff[k].not_null) c += "if (" + slot + ".is_null()) sqlos::trap();\n";
   }
   for (const EffCol& e : rest) {
@@ -1315,7 +1736,15 @@ std::string Generator::sys_row_code(const Table* t,
 }
 
 std::string Generator::gen_insert(const sql::InsertStatement& s) {
-  if (!s.with.empty()) refuse("WITH clause on INSERT");
+  // WITH may stand before the INSERT or before its SELECT; it means the same.
+  std::shared_ptr<sql::SelectStatement> query = s.select;
+  if (!s.with.empty()) {
+    if (query == nullptr) refuse("WITH clause on INSERT ... VALUES");
+    if (!query->with.empty()) refuse("multiple CTEs");
+    query = std::make_shared<sql::SelectStatement>(*query);
+    query->with = s.with;
+    query->recursive = s.recursive;
+  }
   if (!s.insert_or.empty()) refuse("INSERT OR " + s.insert_or);
   if (s.upsert != nullptr) refuse("ON CONFLICT");
   if (!s.returning.empty()) refuse("RETURNING");
@@ -1323,8 +1752,8 @@ std::string Generator::gen_insert(const sql::InsertStatement& s) {
   const Table* t = catalog_.find(s.table);
   if (t == nullptr) internal("unknown table " + q(s.table));
   if (t->kind == TableKind::View) internal("INSERT into view " + q(s.table));
-  if (t->sys == SystemClass::IoRead || t->sys == SystemClass::Boot) {
-    internal(q(t->name) + " accepts SELECT only");
+  if (select_only(t->sys) || t->sys == SystemClass::Cpu) {
+    internal(q(t->name) + " does not accept INSERT");
   }
   if (s.default_values && t->system()) {
     refuse("DEFAULT VALUES on system tables");
@@ -1431,7 +1860,9 @@ std::string Generator::gen_insert(const sql::InsertStatement& s) {
     const std::string app = "app" + std::to_string(next_id()) + "_";
     std::vector<std::string> out_names;
     const std::string core =
-        gen_select_core(*s.select, Scope{}, app, nullptr, &out_names);
+        query->with.empty()
+            ? gen_select_core(*query, Scope{}, app, nullptr, &out_names)
+            : gen_with(*query, app, &out_names);
     if (out_names.size() != eff.size()) {
       internal("INSERT ... SELECT returns " + std::to_string(out_names.size()) +
                " column(s) but " + std::to_string(eff.size()) + " targeted");
@@ -1473,13 +1904,12 @@ std::string Generator::gen_insert(const sql::InsertStatement& s) {
 std::string Generator::gen_update(const sql::UpdateStatement& s) {
   if (!s.with.empty()) refuse("WITH clause on UPDATE");
   if (!s.returning.empty()) refuse("RETURNING");
-  if (!s.from.empty()) refuse("UPDATE ... FROM");
 
   const Table* t = catalog_.find(s.table);
   if (t == nullptr) internal("unknown table " + q(s.table));
   if (t->kind == TableKind::View) internal("UPDATE on view " + q(s.table));
   if (t->sys == SystemClass::IoRead || t->sys == SystemClass::IoWrite ||
-      t->sys == SystemClass::Cr3Write || t->sys == SystemClass::Boot) {
+      t->sys == SystemClass::Cr3Write || select_only(t->sys)) {
     internal(q(t->name) + " cannot be updated");
   }
   const std::string rel_key = lower(s.alias.empty() ? s.table : s.alias);
@@ -1487,8 +1917,10 @@ std::string Generator::gen_update(const sql::UpdateStatement& s) {
   if (t->sys == SystemClass::Memory || t->sys == SystemClass::Phys) {
     // Only `SET value = ... WHERE address = <expr>` compiles.
     const bool qword = t->sys == SystemClass::Phys;
-    const HwContract c = extract_contract(s.where.get(), "address", false);
-    if (!c.found || c.value == nullptr || expr_has_column(*c.value)) {
+    if (!s.from.empty()) refuse("UPDATE ... FROM on a hardware table");
+    const HwContract c = extract_contract(
+        s.where.get(), HwRel{rel_key, {"address", "value"}}, "address", false);
+    if (!c.found || c.value == nullptr) {
       refuse(qword ? "UPDATE on phys supports only WHERE address = <expr>"
                    : "UPDATE on memory supports only WHERE address = <expr>");
     }
@@ -1557,20 +1989,59 @@ std::string Generator::gen_update(const sql::UpdateStatement& s) {
   if (s.assignments.empty()) internal("UPDATE without assignments");
 
   Scope sc;
-  Binding b;
-  b.key = rel_key;
   const std::string loop = "i" + std::to_string(next_id()) + "_";
-  for (const ColInfo& col : cg->columns) {
-    b.cols.push_back({col.name, ColSrc{true, cg->storage, col.idx, "", loop}});
+  const auto add_scan = [&](const TableCG& from, const std::string& key,
+                            const std::string& var) {
+    Binding b;
+    b.key = key;
+    for (const ColInfo& col : from.columns) {
+      b.cols.push_back({col.name, ColSrc{true, from.storage, col.idx, "", var}});
+    }
+    sc.bindings.push_back(std::move(b));
+    return "for (sqlos::u32 " + var + " = 0; " + var + " < " + from.storage +
+           ".count; ++" + var + ") {\n";
+  };
+  std::vector<std::string> loops = {add_scan(*cg, rel_key, loop)};
+  if (!s.from.empty()) {
+    // UPDATE t SET ... FROM u WHERE ...: each row of t takes its values from
+    // the first row of u that matches.
+    const sql::TableRef& r = s.from[0];
+    if (s.from.size() > 1 || r.kind != sql::TableRef::Kind::Table) {
+      refuse("UPDATE ... FROM with anything but one table");
+    }
+    const Table* ft = catalog_.find(r.name);
+    if (ft == nullptr) internal("table " + q(r.name) + " not in catalog");
+    if (ft->kind == TableKind::View) refuse("SELECT from view " + q(ft->name));
+    const TableCG* from = cg_for(r.name);
+    if (from == nullptr) refuse("UPDATE ... FROM a hardware table");
+    if (from->storage == cg->storage) refuse("UPDATE ... FROM the same table");
+    if (!r.column_aliases.empty()) refuse("column aliases in UPDATE ... FROM");
+    loops.push_back(add_scan(*from, lower(r.alias.empty() ? r.name : r.alias),
+                             "i" + std::to_string(next_id()) + "_"));
   }
-  sc.bindings.push_back(b);
 
+  std::string pre;
+  const Scoped<std::string*> hoist(&hoist_, &pre);
+  std::vector<std::vector<const sql::Expr*>> conditions(loops.size());
+  if (s.where) {
+    std::vector<const sql::Expr*> all;
+    collect_conjuncts(s.where.get(), &all);
+    for (const sql::Expr* e : all) {
+      conditions[static_cast<std::size_t>(std::max(last_binding(*e, sc), 0))]
+          .push_back(e);
+    }
+  }
   std::string code;
-  code += "for (sqlos::u32 " + loop + " = 0; " + loop + " < " + cg->storage +
-          ".count; ++" + loop + ") {\n";
-  const std::string cond =
-      s.where ? cond_code({s.where.get()}, sc) : std::string();
-  if (!cond.empty()) code += "  if (" + cond + ") {\n";
+  std::string closers;
+  for (std::size_t i = 0; i < loops.size(); ++i) {
+    code += loops[i];
+    closers += "}\n";
+    const std::string cond = cond_code(conditions[i], sc);
+    if (!cond.empty()) {
+      code += "if (" + cond + ") {\n";
+      closers += "}\n";
+    }
+  }
 
   // Assignments are simultaneous: evaluate every right-hand side first.
   std::vector<int> fields;
@@ -1599,11 +2070,11 @@ std::string Generator::gen_update(const sql::UpdateStatement& s) {
       code += "  if (" + temps[k] + ".is_null()) sqlos::trap();\n";
     }
     code += "  " + cg->storage + ".c" + std::to_string(fields[k]) + "[" + loop +
-            "] = " + temps[k] + ";\n";
+            "] = " +
+            (in_trigger_ ? "sqlos::keep(" + temps[k] + ")" : temps[k]) + ";\n";
   }
-  if (!cond.empty()) code += "}\n";
-  code += "}\n";
-  return code;
+  if (loops.size() > 1) code += "break;\n";
+  return pre + code + closers;
 }
 
 // ------------------------------------------------------------ DELETE --------
@@ -1631,10 +2102,11 @@ std::string Generator::gen_delete(const sql::DeleteStatement& s) {
     b.cols.push_back({col.name, ColSrc{true, cg->storage, col.idx, "", loop}});
   }
   sc.bindings.push_back(b);
+  std::string code;
+  const Scoped<std::string*> hoist(&hoist_, &code);
   const std::string cond = cond_code({s.where.get()}, sc);
 
   // Stable compaction: keep=0 counts the surviving prefix.
-  std::string code;
   code += "sqlos::u32 keep_ = 0;\n";
   code += "for (sqlos::u32 " + loop + " = 0; " + loop + " < " + cg->storage +
           ".count; ++" + loop + ") {\n";
@@ -1655,6 +2127,10 @@ std::string Generator::gen_delete(const sql::DeleteStatement& s) {
 
 std::string Generator::resolve_column(const sql::Expr& e, const Scope& sc) {
   if (e.parts.empty()) internal("column reference without a name");
+  if (aggregate_ != nullptr && binding_of(e, sc) >= 0) {
+    refuse("column " + q(join_dot(e.parts)) +
+           " next to an aggregate function (GROUP BY)");
+  }
   const std::string name = lower(e.parts.back());
   if (e.parts.size() >= 2) {
     const std::string qual = lower(e.parts[e.parts.size() - 2]);
@@ -1664,6 +2140,14 @@ std::string Generator::resolve_column(const sql::Expr& e, const Scope& sc) {
         if (col.first == name) return col_code(col.second);
       }
       internal("column " + join_dot(e.parts) + " does not exist in " + q(qual));
+    }
+    if (in_trigger_ && qual == "new") {
+      const TableCG* row = cg_for("interrupt");
+      for (const ColInfo& c : row->columns) {
+        if (c.name == name) {
+          return row->storage + ".c" + std::to_string(c.idx) + "[0]";
+        }
+      }
     }
     internal("unknown qualifier " + q(qual) + " in " + join_dot(e.parts));
   }
@@ -1735,6 +2219,8 @@ std::string Generator::gen_binary(const sql::Expr& e, const Scope& sc) {
 
 std::string Generator::gen_case(const sql::Expr& e, const Scope& sc) {
   if (e.args.size() != e.results.size()) internal("CASE branch mismatch");
+  // Only the branch taken is evaluated, its subqueries included.
+  const Scoped<std::string*> in_place(&hoist_, nullptr);
   std::string chain =
       e.else_result ? gen_expr(*e.else_result, sc) : "sqlos::Value::null()";
 
@@ -1761,14 +2247,38 @@ std::string Generator::gen_case(const sql::Expr& e, const Scope& sc) {
   return chain;
 }
 
+std::string Generator::gen_aggregate(const sql::Expr& e, const Scope& sc) {
+  const std::string fn = lower(e.parts.back());
+  if (aggregate_ == nullptr) {
+    refuse("aggregate function " + q(fn) + " outside a select list");
+  }
+  if (e.distinct) refuse("DISTINCT in an aggregate function");
+  AggregateContext* const context = aggregate_;
+  const std::string var = "agg" + std::to_string(next_id()) + "_";
+  context->declare += "sqlos::Agg " + var + ";\n";
+  if (e.star) {
+    context->accumulate += "sqlos::agg_count_row(" + var + ");\n";
+    return "sqlos::agg_count_result(" + var + ")";
+  }
+  if (e.args.size() != 1 || !e.args[0]) {
+    refuse("aggregate function " + q(fn) + " without exactly one argument");
+  }
+  // The argument is a row's: columns are fine there, aggregates are not.
+  const Scoped<AggregateContext*> row(&aggregate_, nullptr);
+  const std::string arg = gen_expr(*e.args[0], sc);
+  const std::string add = fn == "avg" ? "sum" : fn;
+  context->accumulate +=
+      "sqlos::agg_" + add + "(" + var + ", " + arg + ");\n";
+  if (fn == "count") return "sqlos::agg_count_result(" + var + ")";
+  if (fn == "avg") return "sqlos::agg_avg_result(" + var + ")";
+  return "sqlos::agg_result(" + var + ")";
+}
+
 std::string Generator::gen_call(const sql::Expr& e, const Scope& sc) {
   if (e.parts.empty()) internal("unnamed function call");
   const std::string fn = lower(e.parts.back());
   if (e.over != nullptr) refuse("window function");
-  if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" ||
-      fn == "max") {
-    refuse("aggregate function " + q(fn));
-  }
+  if (is_aggregate_name(fn)) return gen_aggregate(e, sc);
   if (e.star) refuse("star in expression");
 
   std::vector<std::string> args;
@@ -1861,6 +2371,55 @@ std::string Generator::gen_call(const sql::Expr& e, const Scope& sc) {
     return code;
   }
   refuse("function " + q(join_dot(e.parts)));
+}
+
+std::string Generator::gen_scalar_subquery(const sql::Expr& e,
+                                           const Scope& sc) {
+  if (e.subquery == nullptr) internal("subquery expression without a query");
+  // Scalar subquery, evaluated inline. The scope mirrors the validator's
+  // subquery_scope: the statement's CTEs, not the enclosing FROM
+  // relations — so this is uncorrelated (correlation is caught as an
+  // unknown column before codegen). Empty result is NULL; a second row
+  // is the standard SQL error, taken through trap() like every other
+  // runtime violation.
+  Scope inner;
+  inner.ctes = sc.ctes;
+  const std::string tag = std::to_string(next_id());
+  const std::string cap = "cap" + tag + "_";
+  const std::string out = "out" + tag + "_";
+  const std::string seen = "seen" + tag + "_";
+  const std::string ctx = "capctx" + tag + "_";
+  std::vector<std::string> names;
+  const std::string core =
+      gen_select_core(*e.subquery, inner, cap, nullptr, &names);
+  if (names.size() != 1) {
+    internal("scalar subquery produces " + std::to_string(names.size()) +
+             " columns");
+  }
+  std::string code = "([&]() -> sqlos::Value {\n";
+  code += "  sqlos::Value " + out + " = sqlos::Value::null();\n";
+  code += "  bool " + seen + " = false;\n";
+  code += "  struct CapCtx" + tag + "_ {\n";
+  code += "    sqlos::Value* out;\n";
+  code += "    bool* seen;\n";
+  code += "  };\n";
+  code += "  CapCtx" + tag + "_ " + ctx + " = {&" + out + ", &" + seen +
+          "};\n";
+  code += "  sqlos::Sink " + cap + ";\n";
+  code += "  " + cap + ".fn = [](void* c_, const sqlos::Row* r_) {\n";
+  code += "    CapCtx" + tag + "_* cap_ = static_cast<CapCtx" + tag +
+          "_*>(c_);\n";
+  code += "    if (*cap_->seen) sqlos::trap();\n";
+  code += "    *cap_->seen = true;\n";
+  code += "    *cap_->out = r_->count > 0u ? r_->cells[0] : "
+          "sqlos::Value::null();\n";
+  code += "  };\n";
+  code += "  " + cap + ".hdr = nullptr;\n";
+  code += "  " + cap + ".ctx = &" + ctx + ";\n";
+  code += core;
+  code += "  return " + out + ";\n";
+  code += "}())";
+  return code;
 }
 
 std::string Generator::gen_expr(const sql::Expr& e, const Scope& sc) {
@@ -1984,51 +2543,14 @@ std::string Generator::gen_expr(const sql::Expr& e, const Scope& sc) {
     case K::Exists:
       refuse("EXISTS");
     case K::Subquery: {
-      if (e.subquery == nullptr) internal("subquery expression without a query");
-      // Scalar subquery, evaluated inline. The scope mirrors the validator's
-      // subquery_scope: the statement's CTEs, not the enclosing FROM
-      // relations — so this is uncorrelated (correlation is caught as an
-      // unknown column before codegen). Empty result is NULL; a second row
-      // is the standard SQL error, taken through trap() like every other
-      // runtime violation.
-      Scope inner;
-      inner.ctes = sc.ctes;
-      const std::string tag = std::to_string(next_id());
-      const std::string cap = "cap" + tag + "_";
-      const std::string out = "out" + tag + "_";
-      const std::string seen = "seen" + tag + "_";
-      const std::string ctx = "capctx" + tag + "_";
-      std::vector<std::string> names;
-      const std::string core =
-          gen_select_core(*e.subquery, inner, cap, nullptr, &names);
-      if (names.size() != 1) {
-        internal("scalar subquery produces " + std::to_string(names.size()) +
-                 " columns");
+      if (hoist_ == nullptr || e.subquery == nullptr ||
+          reads_hardware(*e.subquery)) {
+        return gen_scalar_subquery(e, sc);
       }
-      std::string code = "([&]() -> sqlos::Value {\n";
-      code += "  sqlos::Value " + out + " = sqlos::Value::null();\n";
-      code += "  bool " + seen + " = false;\n";
-      code += "  struct CapCtx" + tag + "_ {\n";
-      code += "    sqlos::Value* out;\n";
-      code += "    bool* seen;\n";
-      code += "  };\n";
-      code += "  CapCtx" + tag + "_ " + ctx + " = {&" + out + ", &" + seen +
-              "};\n";
-      code += "  sqlos::Sink " + cap + ";\n";
-      code += "  " + cap + ".fn = [](void* c_, const sqlos::Row* r_) {\n";
-      code += "    CapCtx" + tag + "_* cap_ = static_cast<CapCtx" + tag +
-              "_*>(c_);\n";
-      code += "    if (*cap_->seen) sqlos::trap();\n";
-      code += "    *cap_->seen = true;\n";
-      code += "    *cap_->out = r_->count > 0u ? r_->cells[0] : "
-              "sqlos::Value::null();\n";
-      code += "  };\n";
-      code += "  " + cap + ".hdr = nullptr;\n";
-      code += "  " + cap + ".ctx = &" + ctx + ";\n";
-      code += core;
-      code += "  return " + out + ";\n";
-      code += "}())";
-      return code;
+      const std::string code = gen_scalar_subquery(e, sc);
+      const std::string var = "once" + std::to_string(next_id()) + "_";
+      *hoist_ += "const sqlos::Value " + var + " = " + code + ";\n";
+      return var;
     }
     case K::FunctionCall:
       return gen_call(e, sc);
@@ -2091,7 +2613,36 @@ std::string Generator::assemble() const {
     out += bodies_[i];
     out += "}\n\n";
   }
+  for (std::size_t i = 0; i < triggers_.size(); ++i) {
+    for (std::size_t k = 0; k < triggers_[i].steps.size(); ++k) {
+      out += "static void t" + std::to_string(i) + "_" + std::to_string(k) +
+             "(sqlos::Sink sink) {\n";
+      out += "  (void)sink;\n";
+      out += triggers_[i].steps[k];
+      out += "}\n\n";
+    }
+  }
   out += "}  // namespace\n\n";
+  out += "extern \"C\" void sqlos_interrupt(sqlos::i64 vector, sqlos::i64 "
+         "error, sqlos::i64 address, sqlos::SinkFn emit, sqlos::HeaderFn "
+         "header, void* user) {\n";
+  out += "  sqlos::Sink sink;\n";
+  out += "  sink.fn = emit;\n";
+  out += "  sink.hdr = header;\n";
+  out += "  sink.ctx = user;\n";
+  out += "  (void)sink;\n";
+  out += "  sqlos::interrupt_begin(vector, error, address);\n";
+  for (std::size_t i = 0; i < triggers_.size(); ++i) {
+    const Trigger& t = triggers_[i];
+    out += t.when.empty() ? "  {\n" : "  if (" + t.when + ") {\n";
+    for (std::size_t k = 0; k < t.steps.size(); ++k) {
+      out += "    t" + std::to_string(i) + "_" + std::to_string(k) +
+             "(sink);\n";
+    }
+    out += "  }\n";
+  }
+  out += "  sqlos::interrupt_end();\n";
+  out += "}\n\n";
   out += "extern \"C\" void sqlos_program(sqlos::SinkFn emit, "
          "sqlos::HeaderFn header, void* user) {\n";
   out += "  sqlos::arena_reset();\n";

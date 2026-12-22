@@ -490,4 +490,22 @@ bool operator!=(const TransactionStatement& a, const TransactionStatement& b) {
   return !(a == b);
 }
 
+bool operator==(const CreateTriggerStatement& a,
+                const CreateTriggerStatement& b) {
+  if (a.if_not_exists != b.if_not_exists || a.name != b.name ||
+      a.table != b.table || (a.when == nullptr) != (b.when == nullptr) ||
+      a.body.size() != b.body.size()) {
+    return false;
+  }
+  if (a.when != nullptr && *a.when != *b.when) return false;
+  for (std::size_t i = 0; i < a.body.size(); ++i) {
+    if (!(a.body[i].statement == b.body[i].statement)) return false;
+  }
+  return true;
+}
+bool operator!=(const CreateTriggerStatement& a,
+                const CreateTriggerStatement& b) {
+  return !(a == b);
+}
+
 }  // namespace sql

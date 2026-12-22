@@ -277,6 +277,22 @@ void walk_equalities(const sql::Expr& e, const std::string& column, Fn&& fn) {
   }
 }
 
+void add_join_conditions(const sql::TableRef& ref, sql::ExprPtr* all) {
+  if (ref.kind != sql::TableRef::Kind::Join) return;
+  if (ref.left) add_join_conditions(*ref.left, all);
+  if (ref.right) add_join_conditions(*ref.right, all);
+  if (!ref.on || join_is_outer(ref.join_type)) return;
+  if (*all == nullptr) {
+    *all = ref.on;
+    return;
+  }
+  sql::Expr both;
+  both.kind = sql::Expr::Kind::Binary;
+  both.name = "AND";
+  both.args = {*all, ref.on};
+  *all = sql::make_expr_ptr(std::move(both));
+}
+
 bool where_constrains(const sql::Expr* where, const std::string& column) {
   if (!where) return false;
   bool found = false;
@@ -315,6 +331,8 @@ class Validator {
   Catalog catalog_;
   SourcePos pos_{1, 1};
   bool allow_default_ = false;
+  const Table* new_row_ = nullptr;  // the trigger's table, inside its body
+  std::set<std::string> triggers_;
 
   // --- scope model ----------------------------------------------------------
   struct Relation {
@@ -407,6 +425,7 @@ class Validator {
   void check_create_view(const sql::CreateViewStatement& s);
   void check_drop(const sql::DropStatement& s);
   void check_alter(const sql::AlterTableStatement& s);
+  void check_create_trigger(const sql::CreateTriggerStatement& s);
 
   Column build_column(const sql::ColumnDef& def, const std::string& table);
   void check_table_constraint(const sql::TableConstraint& tc,
@@ -476,6 +495,15 @@ Validator::Lookup Validator::find_column(const Scope& scope,
       return lk;
     }
     return lk;  // relation matched, column missing → unknown column
+  }
+  // Inside a trigger NEW is the inserted row, visible at every depth.
+  if (new_row_ != nullptr && lq == "new") {
+    for (const Column& c : new_row_->columns) {
+      if (!ci_eq(c.name, lname)) continue;
+      lk.found = true;
+      lk.column = &c;
+      return lk;
+    }
   }
   return lk;
 }
@@ -1350,7 +1378,11 @@ std::vector<Column> Validator::validate_core(const sql::SelectStatement& s,
 
   if (!s.is_values) {
     add_from_list(s.from, with_scope, &scope);
-    check_read_contracts(scope, s.where.get());
+    // An inner join's ON is a WHERE by another name, so a hardware table's
+    // contract may be stated there too.
+    sql::ExprPtr conditions = s.where;
+    for (const sql::TableRef& ref : s.from) add_join_conditions(ref, &conditions);
+    check_read_contracts(scope, conditions.get());
 
     bool any_star = false;
     for (const sql::SelectItem& item : s.columns) {
@@ -1553,11 +1585,11 @@ void Validator::check_insert(const sql::InsertStatement& s) {
     if (target->kind == TableKind::View) {
       error("cannot modify view " + q(s.table));
       target = nullptr;  // suppress downstream contract checks
-    } else if (target->sys == SystemClass::IoRead) {
+    } else if (select_only(target->sys)) {
       error(q(target->name) + " accepts SELECT only");
       target = nullptr;
-    } else if (target->sys == SystemClass::Boot) {
-      error(q(target->name) + " accepts SELECT only");
+    } else if (target->sys == SystemClass::Cpu) {
+      error(q(target->name) + " accepts SELECT and UPDATE only");
       target = nullptr;
     }
   }
@@ -1780,7 +1812,7 @@ void Validator::check_update(const sql::UpdateStatement& s) {
     } else if (target->sys == SystemClass::Cr3Write) {
       error(q(target->name) + " accepts INSERT only");
       skip_contracts = true;
-    } else if (target->sys == SystemClass::Boot) {
+    } else if (select_only(target->sys)) {
       error(q(target->name) + " accepts SELECT only");
       skip_contracts = true;
     }
@@ -1927,8 +1959,11 @@ void Validator::check_delete(const sql::DeleteStatement& s) {
                target->sys == SystemClass::Phys) {
       error(q(target->name) + " does not support DELETE (use UPDATE instead)");
       skip_contracts = true;
-    } else if (target->sys == SystemClass::Boot) {
+    } else if (select_only(target->sys)) {
       error(q(target->name) + " accepts SELECT only");
+      skip_contracts = true;
+    } else if (target->sys == SystemClass::Cpu) {
+      error(q(target->name) + " accepts SELECT and UPDATE only");
       skip_contracts = true;
     }
     if (target->sys != SystemClass::None && !s.returning.empty()) {
@@ -2322,6 +2357,43 @@ void Validator::check_alter(const sql::AlterTableStatement& s) {
   }
 }
 
+void Validator::check_create_trigger(const sql::CreateTriggerStatement& s) {
+  if (triggers_.count(lower(s.name)) != 0) {
+    if (!s.if_not_exists) error("trigger " + q(s.name) + " already exists");
+    return;
+  }
+  triggers_.insert(lower(s.name));
+
+  const Table* found = catalog_.find(s.table);
+  if (found == nullptr) {
+    error("unknown table " + q(s.table));
+    return;
+  }
+  if (found->kind == TableKind::View) {
+    error("cannot create a trigger on view " + q(s.table));
+    return;
+  }
+  const Table table = *found;
+  new_row_ = &table;
+  if (s.when) expect_condition(s.when.get(), Scope{}, "WHEN condition");
+  for (const sql::TriggerStep& step : s.body) {
+    pos_ = SourcePos{step.line, step.column};
+    if (const auto* p = std::get_if<sql::SelectStatement>(&step.statement)) {
+      check_select(*p);
+    } else if (const auto* p =
+                   std::get_if<sql::InsertStatement>(&step.statement)) {
+      check_insert(*p);
+    } else if (const auto* p =
+                   std::get_if<sql::UpdateStatement>(&step.statement)) {
+      check_update(*p);
+    } else if (const auto* p =
+                   std::get_if<sql::DeleteStatement>(&step.statement)) {
+      check_delete(*p);
+    }
+  }
+  new_row_ = nullptr;
+}
+
 // --- dispatch ----------------------------------------------------------------
 
 void Validator::check_statement(const sql::Statement& statement) {
@@ -2343,6 +2415,9 @@ void Validator::check_statement(const sql::Statement& statement) {
     check_drop(*s);
   } else if (const auto* s = std::get_if<sql::AlterTableStatement>(&statement)) {
     check_alter(*s);
+  } else if (const auto* s =
+                 std::get_if<sql::CreateTriggerStatement>(&statement)) {
+    check_create_trigger(*s);
   }
   // TransactionStatement: nothing to check.
 }

@@ -483,7 +483,8 @@ override SRCFILES := $(shell find -L src cc-runtime/src -type f ! -path 'src/arc
 override SRCFILES += $(shell find -L src/arch/$(ARCH) -type f 2>/dev/null | LC_ALL=C sort)
 # Obtain the object and header dependencies file names.
 override CFILES := $(filter %.c,$(SRCFILES))
-override CXXFILES := $(filter %.cpp,$(SRCFILES))
+# src/sql/program.cpp is generated, so in a fresh checkout find misses it.
+override CXXFILES := $(sort $(filter %.cpp,$(SRCFILES)) src/sql/program.cpp)
 override ASFILES := $(filter %.S,$(SRCFILES))
 override OBJ := $(addprefix obj-$(ARCH)/,$(CFILES:.c=.c.o) $(CXXFILES:.cpp=.cpp.o) $(ASFILES:.S=.S.o))
 override HEADER_DEPS := $(addprefix obj-$(ARCH)/,$(CFILES:.c=.c.d) $(CXXFILES:.cpp=.cpp.d) $(ASFILES:.S=.S.d))
@@ -518,7 +519,15 @@ override SQLOS_ROOT := ../../sql-os
 override SQLOS_BIN := $(SQLOS_ROOT)/build/sqlos
 override SQLOS_DEPS := $(wildcard $(SQLOS_ROOT)/src/*.cpp $(SQLOS_ROOT)/include/sqlos/*.hpp $(SQLOS_ROOT)/include/sqlos/runtime/*.hpp)
 
-src/sql/program.cpp: src/sql/program.sql $(SQLOS_BIN) $(SQLOS_DEPS)
+# Which of src/sql/*.sql is the kernel: `make SQL=processes`.
+SQL := program
+
+# Remembers the choice, so that another one regenerates the program.
+.PHONY: sql-choice
+src/sql/.choice: sql-choice
+	@echo '$(SQL)' | cmp -s - $@ || echo '$(SQL)' > $@
+
+src/sql/program.cpp: src/sql/$(SQL).sql src/sql/.choice $(SQLOS_BIN) $(SQLOS_DEPS)
 	$(SQLOS_BIN) --emit $@ $<
 
 $(SQLOS_BIN): $(SQLOS_DEPS) $(SQLOS_ROOT)/CMakeLists.txt

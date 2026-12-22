@@ -803,4 +803,18 @@ std::string format(const TransactionStatement& statement) {
   return statement.action;
 }
 
+std::string format(const CreateTriggerStatement& statement) {
+  std::string out = "CREATE TRIGGER ";
+  if (statement.if_not_exists) out += "IF NOT EXISTS ";
+  out += quote_identifier(statement.name) + " AFTER INSERT ON " +
+         quote_dotted(statement.table);
+  if (statement.when != nullptr) out += " WHEN " + format(*statement.when);
+  out += " BEGIN ";
+  for (const TriggerStep& step : statement.body) {
+    out += std::visit([](const auto& s) { return format(s); }, step.statement);
+    out += "; ";
+  }
+  return out + "END";
+}
+
 }  // namespace sql

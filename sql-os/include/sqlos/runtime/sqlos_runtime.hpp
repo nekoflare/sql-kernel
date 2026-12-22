@@ -213,6 +213,75 @@ struct BootInfoStore {
 };
 inline BootInfoStore g_boot_info = {};
 
+// --- interrupts -------------------------------------------------------------
+
+// The interrupted context as one SQL row. The host copies the registers in
+// before sqlos_interrupt() and loads whatever is there back afterwards.
+struct CpuStore {
+  u32 count;
+  Value c0[1];   // rax
+  Value c1[1];   // rbx
+  Value c2[1];   // rcx
+  Value c3[1];   // rdx
+  Value c4[1];   // rsi
+  Value c5[1];   // rdi
+  Value c6[1];   // rbp
+  Value c7[1];   // r8
+  Value c8[1];   // r9
+  Value c9[1];   // r10
+  Value c10[1];  // r11
+  Value c11[1];  // r12
+  Value c12[1];  // r13
+  Value c13[1];  // r14
+  Value c14[1];  // r15
+  Value c15[1];  // rip
+  Value c16[1];  // cs
+  Value c17[1];  // rflags
+  Value c18[1];  // rsp
+  Value c19[1];  // ss
+  Value c20[1];  // cr3
+};
+inline CpuStore g_cpu = {};
+
+// The interrupt being handled: one row while its triggers run, else none.
+struct InterruptStore {
+  u32 count;
+  Value c0[1];  // vector
+  Value c1[1];  // error code (0 where the CPU pushes none)
+  Value c2[1];  // address (CR2)
+};
+inline InterruptStore g_interrupt = {};
+
+// Generated next to sqlos_program: runs the program's triggers on
+// `interrupt`, in the order they were created. Does nothing when it has none.
+extern "C" void sqlos_interrupt(i64 vector, i64 error, i64 address,
+                                SinkFn emit, HeaderFn header, void* user);
+
+// Text a trigger produces is given back when the interrupt is done, or the
+// arena would run out after so many ticks — unless the trigger stored some in
+// a table, which must outlive it. Stores inside triggers go through keep().
+inline u32 g_arena_mark = 0;
+inline bool g_arena_keep = false;
+inline Value keep(Value v) {
+  if (v.kind == Kind::Text && v.as_text.p >= g_arena + g_arena_mark &&
+      v.as_text.p < g_arena + SQLOS_ARENA_BYTES) {
+    g_arena_keep = true;
+  }
+  return v;
+}
+inline void interrupt_begin(i64 vector, i64 error, i64 address) {
+  g_arena_mark = g_arena_pos;
+  g_arena_keep = false;
+  g_interrupt.c0[0] = Value::i(vector);
+  g_interrupt.c1[0] = Value::i(error);
+  g_interrupt.c2[0] = Value::i(address);
+  g_interrupt.count = 1;
+}
+inline void interrupt_end() {
+  g_interrupt.count = 0;
+  if (!g_arena_keep) g_arena_pos = g_arena_mark;
+}
+
 // --- port I/O ---------------------------------------------------------------
 
 #if defined(SQLOS_HOSTED)
@@ -482,7 +551,7 @@ inline f64 pow_f64(f64 x, f64 y) {
       base *= base;
       n >>= 1;
     }
-    if ((i64)ay & 1) r = -r;
+    if (x < 0 && ((i64)ay & 1)) r = -r;
     if (y < 0) r = 1 / r;
     return r;
   }
@@ -1283,6 +1352,92 @@ inline Value fn_abs(Value x) {
   trap();
 }
 
+// --- ORDER BY / LIMIT -------------------------------------------------------
+
+// Three-way order of two sort keys: < 0 when `a` comes first. Unlike the
+// comparison operators this is total over one column's values: NULLs go where
+// `nulls_first` says, false sorts before true.
+inline i32 order_cmp(Value a, Value b, bool descending, bool nulls_first) {
+  if (a.is_null() || b.is_null()) {
+    if (a.is_null() && b.is_null()) return 0;
+    return a.is_null() == nulls_first ? -1 : 1;
+  }
+  i32 c = 0;
+  if (a.kind == Kind::Bool && b.kind == Kind::Bool) {
+    c = (i32)a.as_bool - (i32)b.as_bool;
+  } else {
+    const Cmp r = cmp_values(a, b);
+    if (r == Cmp::Bad) trap();
+    c = r == Cmp::Lt ? -1 : (r == Cmp::Gt ? 1 : 0);
+  }
+  return descending ? -c : c;
+}
+
+// Stable bottom-up merge sort of row numbers 0..n-1 into `idx`; `tmp` is
+// scratch of the same size. `less(a, b)`: row a comes strictly before row b.
+inline void sort_rows(u32* idx, u32* tmp, u32 n, bool (*less)(u32, u32)) {
+  for (u32 k = 0; k < n; ++k) idx[k] = k;
+  for (u32 width = 1; width < n; width *= 2) {
+    for (u32 lo = 0; lo < n; lo += 2 * width) {
+      const u32 mid = lo + width < n ? lo + width : n;
+      const u32 hi = lo + 2 * width < n ? lo + 2 * width : n;
+      u32 l = lo;
+      u32 r = mid;
+      for (u32 k = lo; k < hi; ++k) {
+        const bool right = l >= mid || (r < hi && less(idx[r], idx[l]));
+        tmp[k] = right ? idx[r++] : idx[l++];
+      }
+    }
+    for (u32 k = 0; k < n; ++k) idx[k] = tmp[k];
+  }
+}
+
+// A LIMIT or OFFSET count: NULL means "none", a negative one is an error.
+inline i64 row_count_arg(Value v, i64 none) {
+  if (v.is_null()) return none;
+  i64 n;
+  if (v.kind == Kind::Real) {
+    n = (i64)round_f64(v.as_real);
+  } else if (v.kind == Kind::Int) {
+    n = v.as_int;
+  } else {
+    trap();
+  }
+  if (n < 0) trap();
+  return n;
+}
+
+// --- aggregates -------------------------------------------------------------
+
+// One aggregate call over the rows of a query. NULLs are skipped; over no
+// rows count is 0 and everything else NULL.
+struct Agg {
+  i64 n = 0;
+  Value acc;
+};
+inline void agg_count_row(Agg& a) { ++a.n; }
+inline void agg_count(Agg& a, Value v) {
+  if (!v.is_null()) ++a.n;
+}
+inline void agg_sum(Agg& a, Value v) {
+  if (v.is_null()) return;
+  a.acc = a.n++ == 0 ? v : v_add(a.acc, v);
+}
+inline void agg_min(Agg& a, Value v) {
+  if (v.is_null()) return;
+  if (a.n++ == 0 || order_cmp(v, a.acc, false, false) < 0) a.acc = v;
+}
+inline void agg_max(Agg& a, Value v) {
+  if (v.is_null()) return;
+  if (a.n++ == 0 || order_cmp(v, a.acc, false, false) > 0) a.acc = v;
+}
+inline Value agg_count_result(const Agg& a) { return Value::i(a.n); }
+inline Value agg_result(const Agg& a) { return a.acc; }
+inline Value agg_avg_result(const Agg& a) {
+  if (a.n == 0) return Value::null();
+  return Value::r(as_f64(a.acc) / (f64)a.n);
+}
+
 inline Value v_coalesce2(Value a, Value b) { return a.is_null() ? b : a; }
 
 inline Value fn_nullif(Value a, Value b) {
@@ -1363,9 +1518,6 @@ inline u8 mem_byte(Value v) {
 #ifndef SQLOS_PHYS_BYTES
 #define SQLOS_PHYS_BYTES (2u << 20)       // hosted: 2 MiB (frames 0..511)
 #endif
-#ifndef SQLOS_PHYS_LIMIT
-#define SQLOS_PHYS_LIMIT 0x80000000ull    // kernel: past 2 GiB is not RAM (-m 2G)
-#endif
 
 #if defined(SQLOS_HOSTED)
 inline u8 g_phys[SQLOS_PHYS_BYTES] = {};
@@ -1373,12 +1525,33 @@ inline u8 g_phys[SQLOS_PHYS_BYTES] = {};
 inline u64 g_hhdm = 0;  // physical P lives at virtual (g_hhdm + P)
 #endif
 
+//
+// In the kernel that is what the bootloader's memory map lists and maps:
+// RAM and the framebuffer, wherever they are and however much there is.
+// Regions it calls reserved or bad may not be mapped. Accesses come in runs,
+// so the region of the last one is tried first.
 inline bool phys_range_ok(i64 a) {
   if (a < 0 || (a & 7) != 0) return false;
 #if defined(SQLOS_HOSTED)
   return (u64)a + 8 <= (u64)SQLOS_PHYS_BYTES;
 #else
-  return (u64)a + 8 <= (u64)SQLOS_PHYS_LIMIT;
+  static i64 base = 0;
+  static i64 end = 0;
+  if (a >= base && a + 8 <= end) return true;
+  for (u32 k = 0; k < g_memory_map.count; ++k) {
+    const i64 from = g_memory_map.c0[k].as_int;
+    const i64 to = from + g_memory_map.c1[k].as_int;
+    if (a < from || a + 8 > to) continue;
+    const Value type = g_memory_map.c2[k];
+    if (cmp_bytes(type.as_text.p, type.as_text.len, "reserved", 8) == 0 ||
+        cmp_bytes(type.as_text.p, type.as_text.len, "bad", 3) == 0) {
+      return false;
+    }
+    base = from;
+    end = to;
+    return true;
+  }
+  return false;
 #endif
 }
 
@@ -1393,14 +1566,15 @@ inline i64 phys_addr(Value v) {
 inline u64 phys_load(i64 addr) {
   if (!phys_range_ok(addr)) trap();
   const u64 a = (u64)addr;
-  u64 w = 0;
 #if defined(SQLOS_HOSTED)
   const u8* p = &g_phys[a];
-#else
-  const volatile u8* p = (const volatile u8*)(g_hhdm + a);
-#endif
+  u64 w = 0;
   for (int k = 0; k < 8; ++k) w |= (u64)p[k] << (k * 8);  // little-endian
   return w;
+#else
+  // One access: the CPU may be walking the entry this word is.
+  return *(const volatile u64*)(g_hhdm + a);
+#endif
 }
 
 inline void phys_store(i64 addr, u64 word) {
@@ -1408,10 +1582,10 @@ inline void phys_store(i64 addr, u64 word) {
   const u64 a = (u64)addr;
 #if defined(SQLOS_HOSTED)
   u8* p = &g_phys[a];
-#else
-  volatile u8* p = (volatile u8*)(g_hhdm + a);
-#endif
   for (int k = 0; k < 8; ++k) p[k] = (u8)(word >> (k * 8));
+#else
+  *(volatile u64*)(g_hhdm + a) = word;
+#endif
 }
 
 // Any i64 bit pattern is a legal word: page-table entries carry flags in

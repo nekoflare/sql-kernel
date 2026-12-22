@@ -218,11 +218,33 @@ struct TransactionStatement {
   std::string action;  // "BEGIN" | "COMMIT" | "ROLLBACK"
 };
 
+// One statement of a trigger body. The position is where it starts in the
+// source, so tools can report a problem inside a long body; it is not part of
+// the statement (two bodies that differ only in layout are equal).
+struct TriggerStep {
+  std::variant<SelectStatement, InsertStatement, UpdateStatement,
+               DeleteStatement>
+      statement;
+  std::size_t line = 1;
+  std::size_t column = 1;
+};
+
+// CREATE TRIGGER name AFTER INSERT ON table [FOR EACH ROW] [WHEN expr]
+// BEGIN statement; ... END
+struct CreateTriggerStatement {
+  bool if_not_exists = false;
+  std::string name;
+  std::string table;
+  ExprPtr when;
+  std::vector<TriggerStep> body;
+};
+
 using Statement = std::variant<SelectStatement, InsertStatement,
                                UpdateStatement, DeleteStatement,
                                CreateTableStatement, CreateIndexStatement,
                                CreateViewStatement, DropStatement,
-                               AlterTableStatement, TransactionStatement>;
+                               AlterTableStatement, TransactionStatement,
+                               CreateTriggerStatement>;
 
 // Canonical SQL rendering of a statement (no trailing semicolon).
 std::string format(const Statement& statement);
@@ -236,6 +258,7 @@ std::string format(const CreateViewStatement& statement);
 std::string format(const DropStatement& statement);
 std::string format(const AlterTableStatement& statement);
 std::string format(const TransactionStatement& statement);
+std::string format(const CreateTriggerStatement& statement);
 
 bool operator==(const InsertStatement& a, const InsertStatement& b);
 bool operator!=(const InsertStatement& a, const InsertStatement& b);
@@ -257,5 +280,9 @@ bool operator==(const AlterTableStatement& a, const AlterTableStatement& b);
 bool operator!=(const AlterTableStatement& a, const AlterTableStatement& b);
 bool operator==(const TransactionStatement& a, const TransactionStatement& b);
 bool operator!=(const TransactionStatement& a, const TransactionStatement& b);
+bool operator==(const CreateTriggerStatement& a,
+                const CreateTriggerStatement& b);
+bool operator!=(const CreateTriggerStatement& a,
+                const CreateTriggerStatement& b);
 
 }  // namespace sql
