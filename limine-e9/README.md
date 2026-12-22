@@ -31,11 +31,12 @@ port `0xE9` (233), the QEMU/Bochs debug console.
    `INSERT INTO cr3_write`, then writes `77` through a virtual address
    and reads it back through `virt_memory` and through the data frame's
    word — no page-walking code exists in C++, the CPU does it
-8. polls the PS/2 keyboard in pure SQL: a bounded `WITH RECURSIVE` loop
-   reads the controller's status port (100 = `0x64`: bit0 = a byte waits,
-   bit5 = a mouse byte — read and discarded either way) and pulls each
-   waiting scancode from the data port (96 = `0x60`), printing every
-   keycode it drains
+8. polls the PS/2 keyboard in pure SQL: a `WITH RECURSIVE` worklist that
+   takes one keystroke per row — the readiness test reads the controller's
+   status port (100 = `0x64`: bit0 = a byte waits, bit5 = a mouse byte —
+   read and discarded either way) and `wait = ms` re-reads it until the
+   data port (96 = `0x60`) has a byte to pull — printing every scancode it
+   drains, and stopping once a budget of silence runs out
 9. writes one more byte straight to the port (`VALUES (233, 69)` → `E`)
 
 `kernel/src/main.cpp` — `kmain()`:
@@ -231,20 +232,24 @@ through `virt_memory` — the CPU walked the four entries SQL just wrote —
 and `84662395338752` is that byte seen from the frame's word
 (`77 << 40`, byte 5 of the little-endian qword); the registry now lists
 frames 258–261 as `pdpt`/`pd`/`pt`/`data` and bitmap byte 32 reads `63`
-(all six claims set). Then the `keycode` table arrives: the poll loop
-steps the i8042 — six rows for the three taps the command injects, make
-and break scancodes in queue order (`s` = 31/159, `q` = 16/144,
-`l` = 38/166; scan-code set 1 adds 128 on release). The injection timing
-matters: anything pressed before the kernel runs is read back out of the
-controller by the BIOS interrupt handler (and a key during Limine's
-countdown diverts to its menu — which is why `limine.conf` sets
-`timeout: 0`), so the command waits for the program's first debugcon
-byte — handoff long past, nothing consumes keys anymore — to queue the
-taps; the poll is the last statement, a handful of milliseconds later.
-The `n < 1000` bound means a boot *without* injection prints the
-`keycode` header alone (2699 bytes instead of 2759) and still reaches
-`E`. The trailing `E` is the standalone
-`INSERT INTO io_8_write ... VALUES (233, 69)` at the end of
+(all six claims set). Then the `keycode` table arrives: the poll is one
+scan per keystroke, each re-reading the controller until a byte shows up —
+six rows for the three taps the command injects, make and break scancodes
+in queue order (`s` = 31/159, `q` = 16/144, `l` = 38/166; scan-code set 1
+adds 128 on release). Two things still decide *when* to inject. Anything
+pressed before the kernel runs is read back out of the controller by the
+BIOS interrupt handler, and a key during Limine's countdown diverts to its
+menu (which is why `limine.conf` sets `timeout: 0`), so the command waits
+for the program's first debugcon byte — handoff long past, nothing consumes
+keys anymore. After that, though, the injection no longer has to beat a
+race: `wait = 3000` holds the first keystroke open for three seconds and
+`wait = 1000` holds each following one for a second, so the taps land in
+the queue whenever they are queued (the recipe's immediate injection, and
+a deliberate one-second delay, both drain the same six rows). The
+`n < 64` cap and the budget mean a boot *without* injection prints the
+`keycode` header alone (2699 bytes instead of 2759) once three seconds of
+silence are spent, and still reaches `E`. The trailing `E` is the
+standalone `INSERT INTO io_8_write ... VALUES (233, 69)` at the end of
 `program.sql` (no newline after it). `boot_time`, `cr3`, the kernel's
 placement and the memory map's split points come from the boot itself, so
 they differ between runs; with this exact QEMU command the allocator,

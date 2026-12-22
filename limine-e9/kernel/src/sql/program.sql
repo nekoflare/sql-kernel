@@ -193,23 +193,30 @@ SELECT value FROM phys
 SELECT frame, owner FROM pages;
 SELECT value FROM volatile_memory WHERE address = 32;
 
--- ps/2 keyboard: poll the controller (status port 100 = 0x64, data port
--- 96 = 0x60) for queued scancodes and print each keycode; the n < 1000
--- bound makes the wait finite, so boot never blocks on an absent key
-WITH RECURSIVE poll(n, ready, code) AS (
-  SELECT 0, 0, 0
+-- ps/2 keyboard: the controller's output buffer (status port 100 = 0x64:
+-- bit0 = a byte waits, bit5 = a mouse byte, drained and discarded either
+-- way; data port 96 = 0x60) is a relation with zero or one rows. `wait = ms`
+-- is the read's budget — it re-reads the port until the readiness test holds
+-- or the budget runs out, so a keystroke is taken whenever it arrives in
+-- that window, not only in the few milliseconds between the banner and the
+-- end of boot. One row per keystroke; a budget spent with no byte to show
+-- for it yields no row, and that is what ends the walk. Boot still stops
+-- after `wait` ms of silence, and n < 64 caps the keystrokes it will take.
+WITH RECURSIVE typed(n, code) AS (
+  SELECT 0, (SELECT value FROM io_8_read
+              WHERE port = 96 AND wait = 3000
+                AND ((SELECT value FROM io_8_read WHERE port = 100)
+                     & 33) = 1)
   UNION ALL
   SELECT n + 1,
-         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)
-                    & 33) = 1 THEN 1 ELSE 0 END,
-         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)
-                    & 1) = 1
-              THEN (SELECT value FROM io_8_read WHERE port = 96)
-              ELSE -1 END
-  FROM poll
-  WHERE n < 1000
+         (SELECT value FROM io_8_read
+           WHERE port = 96 AND wait = 1000
+             AND ((SELECT value FROM io_8_read WHERE port = 100)
+                  & 33) = 1)
+  FROM typed
+  WHERE n < 64 AND code IS NOT NULL
 )
-SELECT code AS keycode FROM poll WHERE ready = 1;
+SELECT code AS keycode FROM typed WHERE code IS NOT NULL;
 
 INSERT INTO io_8_write (port, value) VALUES (233, 69);
 -- E 

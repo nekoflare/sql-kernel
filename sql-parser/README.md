@@ -1,5 +1,4 @@
 bewaaareee its vibecoded.
-only the sql i wrote for the kernel is not
 
 # sql-parser
 

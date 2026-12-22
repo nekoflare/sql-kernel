@@ -389,6 +389,7 @@ class Validator {
 
   // --- range checks ---------------------------------------------------------
   void check_port(long long v);
+  void check_wait(long long v);
   void check_io_value(int width, long long v);
   void check_address(long long v);
   void check_phys_address(long long v);
@@ -682,6 +683,7 @@ void Validator::check_read_contracts(const Scope& scope,
       } else {
         for (long long v : where_const_equals(where, "port")) check_port(v);
       }
+      for (long long v : where_const_equals(where, "wait")) check_wait(v);
     } else if (t.sys == SystemClass::Memory) {
       if (!where_constrains(where, "address")) {
         error(q(t.name) +
@@ -711,6 +713,17 @@ void Validator::check_read_contracts(const Scope& scope,
 void Validator::check_port(long long v) {
   if (v < 0 || v > 65535) {
     error("port " + std::to_string(v) + " is out of range 0..65535");
+  }
+}
+
+// A read's `wait` budget is a duration in milliseconds: 0 means the single
+// attempt every read without one makes, a positive value keeps re-reading the
+// port until the rest of the WHERE holds or the budget runs out. Mirrors
+// SQLOS_WAIT_MAX in runtime/sqlos_runtime.hpp, which traps the non-constant
+// form.
+void Validator::check_wait(long long v) {
+  if (v < 0 || v > 60000) {
+    error("wait " + std::to_string(v) + " is out of range 0..60000 ms");
   }
 }
 
@@ -1805,6 +1818,9 @@ void Validator::check_update(const sql::UpdateStatement& s) {
           for (long long v : where_const_equals(s.where.get(), "port")) {
             check_port(v);
           }
+        }
+        for (long long v : where_const_equals(s.where.get(), "wait")) {
+          check_wait(v);
         }
       } else if (r.table->sys == SystemClass::Memory ||
                  r.table->sys == SystemClass::Phys) {

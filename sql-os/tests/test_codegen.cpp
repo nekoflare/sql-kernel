@@ -201,25 +201,29 @@ const char* kSchema =
     "CREATE TABLE nodes (id INT, parent INT, depth INT);";
 
 // The keyboard poll, byte-for-byte what the boot program runs: a bounded
-// worklist that steps the PS/2 controller — status port 0x64 (bit0 = a byte
-// waits, bit5 = a mouse byte, drained and discarded either way), data port
-// 0x60 — and prints every keyboard scancode it pulls. The n < 1000 bound
-// makes the wait finite: one row per try, so the 1024-row worklist cap is
-// never reached, with or without keys.
+// worklist over io_8_read that steps the PS/2 controller — status port 0x64
+// (bit0 = a byte waits, bit5 = a mouse byte, drained and discarded either
+// way) is the scan's readiness test, data port 0x60 the byte itself. The
+// `wait = ms` parameter is what makes it a poll: the read keeps re-reading
+// the port while the readiness test holds false, and a budget spent with no
+// byte to show for it yields no row — which is what ends the walk, with or
+// without keys. One row per keystroke, so the 1024-row worklist cap is
+// never reached.
 const char* kKeyboardPoll =
-    "WITH RECURSIVE poll(n, ready, code) AS ("
-    "  SELECT 0, 0, 0"
+    "WITH RECURSIVE typed(n, code) AS ("
+    "  SELECT 0, (SELECT value FROM io_8_read"
+    "              WHERE port = 96 AND wait = 3000"
+    "                AND ((SELECT value FROM io_8_read WHERE port = 100)"
+    "                     & 33) = 1)"
     "  UNION ALL"
     "  SELECT n + 1,"
-    "         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)"
-    "                  & 33) = 1 THEN 1 ELSE 0 END,"
-    "         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)"
-    "                  & 1) = 1"
-    "              THEN (SELECT value FROM io_8_read WHERE port = 96)"
-    "              ELSE -1 END"
-    "  FROM poll"
-    "  WHERE n < 1000"
-    ") SELECT code AS keycode FROM poll WHERE ready = 1;";
+    "         (SELECT value FROM io_8_read"
+    "           WHERE port = 96 AND wait = 1000"
+    "             AND ((SELECT value FROM io_8_read WHERE port = 100)"
+    "                  & 33) = 1)"
+    "  FROM typed"
+    "  WHERE n < 64 AND code IS NOT NULL"
+    ") SELECT code AS keycode FROM typed WHERE code IS NOT NULL;";
 
 }  // namespace
 
@@ -705,16 +709,21 @@ TEST(run_io_widths) {
 // The keyboard protocol lives entirely in SQL: kKeyboardPoll is a bounded
 // poll loop over io_8_read. The hosted controller pre-queues its scancode
 // stream from SQLOS_KEYS; the kernel polls the real i8042 the same way.
+// A run that waits prints its budget back as "SLEEP <ms> (x<count>)": hosted
+// sleeps cost no wall clock, so the total is the evidence that the retry
+// loop actually walked.
 
 TEST(run_keyboard_poll) {
   CHECK_RUNS_KEYS(kKeyboardPoll, "kb_poll",
-                  "31\n159\n16\n144\n38\n166", "31,159,16,144,38,166");
+                  "31\n159\n16\n144\n38\n166\nSLEEP 1000 (x1000)",
+                  "31,159,16,144,38,166");
 }
 
-// With nothing queued the poll still terminates on the n < 1000 bound and
-// prints no keycode row — the property the boot capture depends on.
+// With nothing queued the poll spends its whole budget and prints no keycode
+// row — the property the boot capture depends on, now bounded by `wait`
+// instead of by an attempt count.
 TEST(run_keyboard_empty) {
-  CHECK_RUNS(kKeyboardPoll, "kb_empty", "", "");
+  CHECK_RUNS(kKeyboardPoll, "kb_empty", "SLEEP 3000 (x3000)", "");
 }
 
 // The keyboard hook is scoped to the controller ports (0x60/0x64): while it
@@ -725,7 +734,55 @@ TEST(run_keyboard_scoped) {
   check_runs(__FILE__, __LINE__,
              std::string(kKeyboardPoll) +
                  "SELECT port, value FROM io_8_read WHERE port = 97;",
-             "kb_scoped", "30\n158\n97|170", "0xAA", false, "0x1e,0x9e");
+             "kb_scoped", "30\n158\n97|170\nSLEEP 1000 (x1000)", "0xAA", false,
+             "0x1e,0x9e");
+}
+
+// `wait` on its own: a budget with nothing to spend it on yields no row,
+// and the readiness conjunct is checked *before* the read — so a queued byte
+// is taken on the first attempt (after it, the buffer the test described is
+// already empty and the read would be dropped).
+TEST(run_wait_timeout) {
+  ++::testing::check_count();
+  check_runs(__FILE__, __LINE__,
+             "SELECT value FROM io_8_read WHERE port = 96 AND wait = 5"
+             " AND ((SELECT value FROM io_8_read WHERE port = 100) & 1) = 1;",
+             "wait_timeout", "SLEEP 5 (x5)", "", false, "");
+}
+
+TEST(run_wait_finds_key) {
+  CHECK_RUNS_KEYS("SELECT value FROM io_8_read WHERE port = 96 AND wait = 3000"
+                  " AND ((SELECT value FROM io_8_read WHERE port = 100)"
+                  " & 1) = 1;",
+                  "wait_key", "31", "31");
+}
+
+// A read with no condition to wait for is still a single attempt: waiting
+// is a promise about a conjunct, and there is none here.
+TEST(run_wait_without_condition) {
+  CHECK_RUNS("SELECT port, value, wait FROM io_8_read WHERE port = 96"
+             " AND wait = 4000;",
+             "wait_bare", "96|170|4000", "0xAA");
+}
+
+TEST(refusals_wait) {
+  // `wait` is a scan parameter, not a column to filter on.
+  CHECK_REFUSED("SELECT value FROM io_8_read WHERE port = 96 AND wait > 5;",
+                "not yet compiled: io read tables support only WHERE wait");
+  CHECK_REFUSED("SELECT value FROM io_8_read WHERE port = 96 AND wait = port;",
+                "not yet compiled: io read tables support only WHERE wait");
+  CHECK_REFUSED("SELECT value FROM io_8_read WHERE port = 96 AND wait + 1 = 5;",
+                "not yet compiled: io read tables support only WHERE wait");
+}
+
+// Every other conjunct still filters: `wait` is optional, and an absent
+// contract must not turn the rest of the WHERE into nothing.
+TEST(run_read_filter_still_applies) {
+  ++::testing::check_count();
+  check_runs(__FILE__, __LINE__,
+             "SELECT port FROM io_8_read WHERE port = 96 AND value = 1;"
+             "SELECT port FROM io_8_read WHERE port = 96 AND value = 170;",
+             "read_filters", "96", "0xAA", false, "");
 }
 
 TEST(run_expr_arith) {

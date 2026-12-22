@@ -132,7 +132,7 @@ each); these tables are backed by hardware or by fixed memory images:
 
 | table | columns | access | compile-time contract |
 |---|---|---|---|
-| `io_8_read` / `io_16_read` / `io_32_read` | `port INT, value INT` | `SELECT` only | `WHERE` must constrain `port` (e.g. `WHERE port = 96`, or with extra conjuncts); constant ports range-checked `0..65535` |
+| `io_8_read` / `io_16_read` / `io_32_read` | `port INT, value INT, wait INT` | `SELECT` only | `WHERE` must constrain `port` (e.g. `WHERE port = 96`, or with extra conjuncts); constant ports range-checked `0..65535`. Optional `wait = <expr>` — a constant `0..60000`, milliseconds — is the read's budget: while the remaining conjuncts hold false the scan re-reads its port, and a budget spent yields no row (`wait` is a scan parameter, so `wait = ...` is all it accepts in `WHERE`) |
 | `io_8_write` / `io_16_write` / `io_32_write` | `port INT, value INT` | `INSERT` only | constant `port` in `0..65535`, constant `value` in the width's range (`0..255` / `0..65535` / `0..4294967295`) |
 | `memory` | `address INT, value INT` | `SELECT` / `INSERT` / `UPDATE` | `SELECT`/`UPDATE` need `WHERE address = <expr>` or `address BETWEEN low AND high` (no `DELETE` — use `UPDATE`); literal addresses `>= 0`, literal values `0..255` |
 | `volatile_memory` | same as `memory` | same | same, separate 64 KiB image |
@@ -214,6 +214,7 @@ not yet compiled: GLOB
 not yet compiled: DEFAULT
 not yet compiled: transaction control
 not yet compiled: io read tables support only WHERE port = <expr>
+ not yet compiled: io read tables support only WHERE wait = <expr>
 not yet compiled: memory tables support only WHERE address = <expr> or address BETWEEN low AND high
 not yet compiled: phys tables support only WHERE address = <expr>
 not yet compiled: UPDATE on phys supports only WHERE address = <expr>
@@ -283,49 +284,68 @@ stepping), so `WHERE address = <expr>` is all it accepts.
 
 ## The PS/2 keyboard in pure SQL
 
-Same rule again: `inb` is the hardware-access layer (C++), the controller
-protocol is SQL. The i8042 hands scancodes out through two ports —
-status `0x64` (port 100: bit0 = a byte waits in the output buffer,
-bit5 = it is a mouse byte) and data `0x60` (port 96) — so reading the
-keyboard is an ordinary bounded poll over `io_8_read`:
+Same rule again: `inb` and the millisecond timer are the hardware-access
+layer (C++), the controller protocol is SQL. The i8042 hands scancodes out
+through two ports — status `0x64` (port 100: bit0 = a byte waits in the
+output buffer, bit5 = it is a mouse byte) and data `0x60` (port 96) — so
+reading the keyboard is an ordinary poll over `io_8_read` whose readiness
+test and budget are both written in SQL:
 
 ```sql
-WITH RECURSIVE poll(n, ready, code) AS (
-  SELECT 0, 0, 0
+WITH RECURSIVE typed(n, code) AS (
+  SELECT 0, (SELECT value FROM io_8_read
+              WHERE port = 96 AND wait = 3000
+                AND ((SELECT value FROM io_8_read WHERE port = 100)
+                     & 33) = 1)
   UNION ALL
   SELECT n + 1,
-         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)
-                    & 33) = 1 THEN 1 ELSE 0 END,
-         CASE WHEN ((SELECT value FROM io_8_read WHERE port = 100)
-                    & 1) = 1
-              THEN (SELECT value FROM io_8_read WHERE port = 96)
-              ELSE -1 END
-  FROM poll
-  WHERE n < 1000
+         (SELECT value FROM io_8_read
+           WHERE port = 96 AND wait = 1000
+             AND ((SELECT value FROM io_8_read WHERE port = 100)
+                  & 33) = 1)
+  FROM typed
+  WHERE n < 64 AND code IS NOT NULL
 )
-SELECT code AS keycode FROM poll WHERE ready = 1;
+SELECT code AS keycode FROM typed WHERE code IS NOT NULL;
 ```
 
-Each worklist row is one try: cells are assigned left to right, so the
-`ready` status read happens first, and `CASE` renders as a lazy ternary —
-the data port is only read when a byte waits, in order, and one read pops
-exactly one scancode (a mouse byte lands in `code` while `ready` stays 0,
-so the filter drops it after the read has freed the buffer). The
-`n < 1000` bound is the whole safety story: one row per try keeps the
-worklist under the 1024-row cap, so boot never blocks on an absent key —
-zero queued keys prints nothing and the program marches on to its last
-statement. This is the poll the boot demo runs verbatim
+The scan splits its conjuncts by what they need: anything that reads
+`value` can only be checked after the read that produces `value`, so the
+status test — which reads a *different* port — is evaluated first, then the
+data port is read, then the rest. That order is the protocol: gating on the
+status *after* the byte was taken would certify a buffer the read has just
+emptied.
+
+`wait = ms` is what turns that into a poll: the scan keeps re-reading its
+port, one attempt per millisecond of budget, until the remaining conjuncts
+hold or the budget runs out. A budget spent with no byte to show for it
+yields **no row** — an empty result, which is the standard SQL answer for
+"there was nothing here" — and in this program the missing row is what
+stops the recursive worklist. So the bounds are visible in the SQL itself:
+`wait = 3000` gives the first keystroke three seconds of silence to arrive,
+`wait = 1000` gives each following one, and `n < 64` caps how many it will
+take. One row per keystroke, so the 1024-row worklist cap is never
+approached. Without the injection the `keycode` table prints header-only
+after those three seconds and the program marches on to its last statement —
+this is the poll the boot demo runs verbatim
 (`../limine-e9/kernel/src/sql/program.sql`).
 
-Hosted, the controller is emulated in the runtime: `SQLOS_KEYS`
-(comma-separated scancodes, decimal or `0x`-prefixed) pre-queues the
-stream and flips `g_hosted_kb_active`, which makes port 100 report
-buffer-full while bytes remain and port 96 pop the next one. The hook is
-opt-in and scoped to the two controller ports — ordinary port tests keep
-the preset-value behavior of `SQLOS_IN_VALUE`. The test contract:
-`run_keyboard_poll` drains a six-scancode queue in order,
-`run_keyboard_empty` proves the bound terminates with nothing queued,
+Hosted, the controller *and* the clock are emulated in the runtime:
+`SQLOS_KEYS` (comma-separated scancodes, decimal or `0x`-prefixed)
+pre-queues the stream and flips `g_hosted_kb_active`, which makes port 100
+report buffer-full while bytes remain and port 96 pop the next one; hosted
+`sleep_ms` costs no wall clock and records the request instead, so a test
+walks the same attempt budget instantly and prints it back as
+`SLEEP <ms> (x<count>)`. The hook is opt-in and scoped to the two
+controller ports — ordinary port tests keep the preset-value behavior of
+`SQLOS_IN_VALUE`. The test contract: `run_keyboard_poll` drains a
+six-scancode queue in order, `run_keyboard_empty` proves the budget
+terminates with nothing queued (and spends exactly its 3000 ms),
 `run_keyboard_scoped` asserts the port scoping (and `0x`-hex parsing),
+`run_wait_timeout` / `run_wait_finds_key` pin the budget and the
+readiness-before-read ordering, `run_read_filter_still_applies` pins that
+an absent `wait` contract does not swallow the other conjuncts,
+`refusals_wait` pins `wait` as a parameter rather than a filter column,
 `compile_keyboard` keeps the poll warning-free under freestanding
 `-Werror`, and `recursive_unrelated_subquery` pins the validation rule it
 leans on — a scalar subquery in the term is fine as long as it does not
@@ -340,15 +360,19 @@ no RTTI:
 * **Freestanding by default.** `g++ -std=c++17 -ffreestanding -c out.cpp`
   must succeed; the tests enforce it with `-Wall -Wextra -Werror`.
 * **Hosted test hooks** via `-DSQLOS_HOSTED`: `in*` returns a preset
-  value, `out*` records the write — so hardware programs are unit-testable
-  on a normal machine. Without it, port I/O uses x86 `in`/`out`
-  instructions.
+  value, `out*` records the write, `sleep_ms` records the request it was
+  asked for — so hardware programs are unit-testable on a normal machine.
+  Without it, port I/O uses x86 `in`/`out` instructions and waiting uses
+  the PIT's channel 2 (ports `0x43`/`0x42`, polled in segments of at most
+  50 ms) — a counter that never advances stretches a wait, it cannot hang
+  the boot.
 * **Dynamic values everywhere.** A `sqlos::Value` (24 bytes: kind +
   payload) represents `NULL`/`INT`/`REAL`/`TEXT`/`BOOL`; SQL `NULL`
   propagates through arithmetic, and `WHERE` treats `NULL` as false.
 * **Fixed capacity.** `SQLOS_TABLE_CAP` 1024 rows per table/worklist,
   `SQLOS_MEM_BYTES` 65536 bytes per memory image, `SQLOS_ARENA_BYTES`
-  65536 bytes of text storage, `SQLOS_MAX_COLS` 64 columns per row.
+  65536 bytes of text storage, `SQLOS_MAX_COLS` 64 columns per row,
+  `SQLOS_WAIT_MAX` 60000 ms for a read's `wait` budget.
 * **Results are a callback.** The program exports
   `extern "C" void sqlos_program(sqlos::SinkFn, sqlos::HeaderFn, void*)`:
   each result set first announces its column names through `header` (skip
@@ -391,9 +415,12 @@ cat e9.log
 
 The monitor pipe waits for the program's first debugcon byte before
 queueing the key taps, so the scancodes reach the i8042 after all of
-Limine's keyboard handling is past and before the poll (the last
-statement) runs. Without the injection the `keycode` table prints
-header-only; `../limine-e9/README.md` explains the timing in detail.
+Limine's keyboard handling is past — and they stay readable for the whole
+`wait` budget of the poll (three seconds for the first keystroke, one for
+each following), so the injection no longer has to land in a millisecond
+window. Without the injection the `keycode` table prints header-only once
+those three seconds are spent; `../limine-e9/README.md` explains the
+timing in detail.
 
 The generated translation unit is compiled with the kernel's freestanding
 flags except `-mno-sse`/`-mno-80387` (the value model has doubles, which the
@@ -429,8 +456,10 @@ See `../limine-e9/README.md` for details.
    whole protocol round trip: live root from `boot_info.cr3`, allocator
    frames, guarded slot link, then the PTE re-pointed at a sixth frame
    and re-flushed — and the PS/2 keyboard poll (a queued six-scancode
-   stream drained and printed in order, bounded termination with nothing
-   queued, controller-port scoping of the hosted hook).
+   stream drained and printed in order, its `wait` budget spent exactly
+   with nothing queued, readiness checked before the data read,
+   controller-port scoping of the hosted hook, and `wait` refused when
+   written as a column filter).
 
 `tests/test_validate.cpp` covers the validator (catalog, contracts, types,
 recursive-CTE structure, issue positions).

@@ -139,5 +139,13 @@ int main() {
                 static_cast<long long>(sqlos::g_hosted_cr3_write),
                 static_cast<unsigned>(sqlos::g_hosted_cr3_count));
   }
+  // A `wait` scan that ran out of things to find spends its budget one
+  // millisecond at a time; hosted sleeps cost no wall clock, so the total is
+  // what says the budget was actually walked.
+  if (sqlos::g_hosted_sleep_count > 0) {
+    std::printf("SLEEP %u (x%u)\n",
+                static_cast<unsigned>(sqlos::g_hosted_sleep_ms),
+                static_cast<unsigned>(sqlos::g_hosted_sleep_count));
+  }
   return 0;
 }

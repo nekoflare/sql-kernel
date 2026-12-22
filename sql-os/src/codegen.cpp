@@ -178,6 +178,23 @@ bool expr_has_column(const sql::Expr& e) {
   return false;
 }
 
+// True when the expression reads `column` — but only outside subqueries,
+// which carry their own (uncorrelated) scope, so their column refs are not
+// this statement's. expr_has_column draws the same line, and for the same
+// reason: it never descends into e.subquery.
+bool refs_column(const sql::Expr& e, const std::string& column) {
+  if (e.kind == K::ColumnRef) return refers_to(&e, column);
+  for (const sql::ExprPtr& a : e.args) {
+    if (a && refs_column(*a, column)) return true;
+  }
+  if (e.operand && refs_column(*e.operand, column)) return true;
+  if (e.else_result && refs_column(*e.else_result, column)) return true;
+  for (const sql::ExprPtr& r : e.results) {
+    if (r && refs_column(*r, column)) return true;
+  }
+  return false;
+}
+
 void collect_conjuncts(const sql::Expr* e, std::vector<const sql::Expr*>* out) {
   if (e->kind == K::Binary && upper(e->name) == "AND" && e->args.size() == 2 &&
       e->args[0] && e->args[1]) {
@@ -348,6 +365,10 @@ class Generator {
   };
   HwContract extract_contract(const sql::Expr* where, const std::string& column,
                               bool allow_between);
+  // The same search over an already-split conjunct list, so a statement's
+  // contracts can be peeled off one after another (port, then wait).
+  HwContract extract_contract(const std::vector<const sql::Expr*>& all,
+                              const std::string& column, bool allow_between);
 
   // Emits one appended row for a user table (cells -> fields, NOT NULL traps).
   std::string store_row_code(const std::string& storage,
@@ -756,6 +777,13 @@ Generator::HwContract Generator::extract_contract(const sql::Expr* where,
   if (where == nullptr) return c;
   std::vector<const sql::Expr*> all;
   collect_conjuncts(where, &all);
+  return extract_contract(all, column, allow_between);
+}
+
+Generator::HwContract Generator::extract_contract(
+    const std::vector<const sql::Expr*>& all, const std::string& column,
+    bool allow_between) {
+  HwContract c;
 
   // Pass 1: column = expr / expr = column with a column-free other side
   // (the hardware locals do not exist yet while the contract is evaluated).
@@ -793,6 +821,10 @@ Generator::HwContract Generator::extract_contract(const sql::Expr* where,
       return c;
     }
   }
+  // No contract: every conjunct is an ordinary filter. Callers that require
+  // one refuse on `found`, so only optional contracts (`wait`) reach here,
+  // and they must not lose their conditions.
+  c.rest = all;
   return c;
 }
 
@@ -872,6 +904,7 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
         b.key = src_key;
         b.cols.push_back({"port", ColSrc{false, "", -1, "v_port", ""}});
         b.cols.push_back({"value", ColSrc{false, "", -1, "v_value", ""}});
+        b.cols.push_back({"wait", ColSrc{false, "", -1, "v_wait", ""}});
         sc.bindings.push_back(std::move(b));
       } else if (t->sys == SystemClass::Memory ||
                  t->sys == SystemClass::Phys) {
@@ -925,27 +958,70 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
   // --- WHERE ---------------------------------------------------------------
   std::string cond;
   if (sk == Sk::IoRead) {
-    const HwContract c = extract_contract(s.where.get(), "port", false);
+    std::vector<const sql::Expr*> conj;
+    if (s.where) collect_conjuncts(s.where.get(), &conj);
+    const HwContract c = extract_contract(conj, "port", false);
     if (!c.found || c.value == nullptr) {
       refuse("io read tables support only WHERE port = <expr>");
     }
     if (expr_has_column(*c.value)) {
       refuse("io read tables support only WHERE port = <expr>");
     }
+    // The optional second contract: `wait = <expr>`, how many milliseconds
+    // this read keeps re-reading its port while the rest of the WHERE holds
+    // false. Absent, it is 0 — the single attempt a read has always made.
+    const HwContract wc = extract_contract(c.rest, "wait", false);
+    for (const sql::Expr* e : wc.rest) {
+      if (refs_column(*e, "wait")) {
+        refuse("io read tables support only WHERE wait = <expr>");
+      }
+    }
+    if (wc.value != nullptr && expr_has_column(*wc.value)) {
+      refuse("io read tables support only WHERE wait = <expr>");
+    }
+    // Split what is left: a conjunct that reads `value` can only be checked
+    // after the read that produces `value`, everything else is the readiness
+    // test and belongs in front of it (gating on the status *after* the data
+    // byte was taken would certify a buffer the read has already emptied).
+    std::vector<const sql::Expr*> pre;
+    std::vector<const sql::Expr*> post;
+    for (const sql::Expr* e : wc.rest) {
+      (refs_column(*e, "value") ? post : pre).push_back(e);
+    }
+
     const std::string pe = gen_expr(*c.value, sc);
+    const std::string we =
+        wc.value != nullptr ? gen_expr(*wc.value, sc)
+                            : std::string("sqlos::Value::i(0)");
     p.head += "{\n";
     p.head += "  sqlos::Value vp_ = " + pe + ";\n";
     p.head += "  if (!vp_.is_null()) {\n";
     p.head += "    sqlos::u16 port_ = sqlos::io_port(vp_);\n";
     p.head += "    sqlos::Value v_port = sqlos::Value::i((sqlos::i64)port_);\n";
+    p.head += "    sqlos::Value v_wait = " + we + ";\n";
+    p.head += "    sqlos::i64 wait_ms_ = sqlos::io_wait(v_wait);\n";
+    p.head += "    sqlos::u32 waited_ = 0;\n";
+    p.head += "    sqlos::Value v_value = sqlos::Value::null();\n";
+    p.head += "    bool take_ = false;\n";
+    p.head += "    for (;;) {\n";
+    p.head += "      take_ = " +
+              (pre.empty() ? std::string("true") : cond_code(pre, sc)) + ";\n";
+    p.head += "      if (take_) {\n";
     const int w = sys_table->io_width;
     const std::string in =
         w == 8 ? "sqlos::inb(port_)" : (w == 16 ? "sqlos::inw(port_)" : "sqlos::inl(port_)");
-    p.head += "    sqlos::Value v_value = sqlos::Value::i((sqlos::i64)" + in +
-              ");\n";
-    p.head += "    (void)v_port; (void)v_value;\n";  // may be unread
-    p.tail = "  }\n}\n";
-    cond = cond_code(c.rest, sc);
+    p.head += "        v_value = sqlos::Value::i((sqlos::i64)" + in + ");\n";
+    p.head += "        (void)v_port; (void)v_value;\n";  // may be unread
+    // One attempt decides: the row, or the wait that has not run out yet.
+    p.tail = "      }\n"
+             "      if (take_ || wait_ms_ <= 0 || waited_ >= "
+             "(sqlos::u32)wait_ms_) break;\n"
+             "      sqlos::sleep_ms(1);\n"
+             "      ++waited_;\n"
+             "    }\n"
+             "  }\n"
+             "}\n";
+    cond = cond_code(post, sc);
   } else if (sk == Sk::Memory) {
     // phys is a qword table: its rows are the 8-aligned addresses, so a
     // range form has no meaningful stepping — only the = form compiles.

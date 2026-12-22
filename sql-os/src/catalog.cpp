@@ -37,6 +37,10 @@ Table make_io_table(int width, bool read) {
   table.io_width = width;
   table.columns.push_back({"port", Type::Int});
   table.columns.push_back({"value", Type::Int});
+  // `wait` is the read's budget, not a property of the byte: how many
+  // milliseconds the scan re-reads its port while the rest of the WHERE
+  // does not hold yet. Reads only — writes take effect when they happen.
+  if (read) table.columns.push_back({"wait", Type::Int});
   return table;
 }
 

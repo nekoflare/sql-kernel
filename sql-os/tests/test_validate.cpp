@@ -82,7 +82,14 @@ TEST(system_catalog_preexists) {
   if (io != nullptr) {
     CHECK(io->system());
     CHECK_EQ(io->io_width, 8);
-    CHECK_EQ(io->columns.size(), 2u);
+    // Reads carry the scan parameter `wait`; writes have no time to speak of.
+    CHECK_EQ(io->columns.size(), 3u);
+    CHECK_EQ(io->columns[2].name, std::string("wait"));
+  }
+  const sqlos::Table* iow = result.catalog.find("io_8_write");
+  CHECK(iow != nullptr);
+  if (iow != nullptr) {
+    CHECK_EQ(iow->columns.size(), 2u);
   }
   CHECK(result.catalog.find("io_32_write") != nullptr);
   const sqlos::Table* mem = result.catalog.find("volatile_memory");
@@ -361,6 +368,19 @@ TEST(io_port_range) {
                 "port 99999 is out of range 0..65535");
   CHECK_INVALID("SELECT value FROM io_16_read WHERE port IN (96, 70000)",
                 "port 70000 is out of range 0..65535");
+}
+
+// `wait` is the read's budget: optional, a duration in milliseconds, and
+// never a reason to hold boot indefinitely.
+TEST(io_read_wait_range) {
+  CHECK_VALID("SELECT value FROM io_8_read WHERE port = 96 AND wait = 3000");
+  CHECK_VALID("SELECT value FROM io_8_read WHERE port = 96 AND wait = 0");
+  CHECK_VALID("SELECT wait FROM io_8_read WHERE port = 96");
+  CHECK_INVALID("SELECT value FROM io_8_read WHERE port = 96 AND wait = -1",
+                "wait -1 is out of range 0..60000 ms");
+  CHECK_INVALID("SELECT value FROM io_8_read WHERE port = 96 AND wait = 60001",
+                "wait 60001 is out of range 0..60000 ms");
+  CHECK_VALID("SELECT value FROM io_8_read WHERE port = 96 AND wait = 60000");
 }
 
 TEST(io_write_valid_and_ranges) {

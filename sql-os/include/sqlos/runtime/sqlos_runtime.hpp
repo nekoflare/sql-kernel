@@ -39,6 +39,9 @@
 #ifndef SQLOS_BOOT_INFO_ROWS
 #define SQLOS_BOOT_INFO_ROWS 1  // boot_info is a single row
 #endif
+#ifndef SQLOS_WAIT_MAX
+#define SQLOS_WAIT_MAX 60000  // max `wait` budget of a hardware read (ms)
+#endif
 
 namespace sqlos {
 
@@ -273,6 +276,17 @@ inline void outl(u16 port, u32 v) {
   ++g_hosted_out_count;
 }
 
+// Hosted waiting: there is no clock to honour, so the request is recorded
+// and the call returns at once. The retry budget of a `wait` scan counts
+// attempts, not wall time, so a timeout terminates with no clock at all —
+// these counters are what the tests assert instead of a duration.
+inline u32 g_hosted_sleep_ms = 0;
+inline u32 g_hosted_sleep_count = 0;
+inline void sleep_ms(u32 ms) {
+  g_hosted_sleep_ms += ms;
+  ++g_hosted_sleep_count;
+}
+
 #elif defined(__x86_64__) || defined(__i386__)
 
 inline u8 inb(u16 port) {
@@ -298,6 +312,41 @@ inline void outw(u16 port, u16 v) {
 }
 inline void outl(u16 port, u32 v) {
   __asm__ volatile("outl %%eax, %%dx" : : "a"(v), "d"(port));
+}
+
+// --- wall-clock waiting -----------------------------------------------------
+//
+// The clock behind a `wait` scan is the PIT's channel 2 (command port 0x43,
+// count port 0x42): a free-running counter that drives no IRQ and no speaker,
+// so sleeping never disturbs the system timer or the beep. One programmed
+// segment is at most 65535 counts of the 1.193182 MHz input — about 54.9 ms
+// — polled until it runs out; longer sleeps are cut into such segments. The
+// gate bit at port 0x61 only lets the counter advance (the speaker amplifier
+// is a different bit and stays as the firmware left it), and the spin bound
+// is the safety net: a counter that never advances stretches a wait, it can
+// never hang the boot.
+inline void pit_delay(u32 counts) {
+  outb(0x61, static_cast<u8>(inb(0x61) | 0x01));  // gate channel 2 open
+  outb(0x43, 0xB0);  // channel 2, lo/hi access, mode 0 (one-shot)
+  outb(0x42, static_cast<u8>(counts & 0xFF));
+  outb(0x42, static_cast<u8>((counts >> 8) & 0xFF));
+  const u16 limit = static_cast<u16>(counts);
+  for (u32 spin = 0; spin < 200000u; ++spin) {
+    outb(0x43, 0x80);  // latch channel 2
+    const u8 lo = inb(0x42);
+    const u8 hi = inb(0x42);
+    const u16 now = static_cast<u16>(lo | (static_cast<u16>(hi) << 8));
+    if (now == 0 || now > limit) return;  // spent, or wrapped past it
+  }
+}
+
+// Sleep for `ms` milliseconds (0 returns immediately).
+inline void sleep_ms(u32 ms) {
+  while (ms > 0) {
+    const u32 seg = ms > 50 ? 50 : ms;  // 50 ms < 65535 counts of 1.193182 MHz
+    pit_delay(seg * 1193182u / 1000u);
+    ms -= seg;
+  }
 }
 
 #else
@@ -1258,6 +1307,18 @@ inline u16 io_port(Value v) {
   if (!arg_i64(v, &p)) trap();
   if (p < 0 || p > 65535) trap();
   return (u16)p;
+}
+
+// The `wait` budget of a hardware read: how long the scan keeps re-reading
+// its port while its remaining WHERE conjuncts do not hold, in milliseconds.
+// 0 is the single attempt every read without a `wait` contract makes. The
+// validator range-checks constant budgets; this traps the runtime form.
+inline i64 io_wait(Value v) {
+  if (v.is_null()) trap();
+  i64 n;
+  if (!arg_i64(v, &n)) trap();
+  if (n < 0 || n > SQLOS_WAIT_MAX) trap();
+  return n;
 }
 
 inline u64 io_value(Value v, u32 width) {
