@@ -1371,6 +1371,12 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
         w == 8 ? "sqlos::inb(port_)" : (w == 16 ? "sqlos::inw(port_)" : "sqlos::inl(port_)");
     p.head += "        v_value = sqlos::Value::i((sqlos::i64)" + in + ");\n";
     p.head += "        (void)v_port; (void)v_value;\n";  // may be unread
+    // The value read has a say in whether this attempt was the one, too.
+    if (!post.empty()) {
+      p.head += "        take_ = " + cond_code(post, sc) + ";\n";
+    }
+    p.head += "      }\n";
+    p.head += "      if (take_) {\n";
     // One attempt decides: the row, or the wait that has not run out yet.
     p.tail = "      }\n"
              "      if (take_ || wait_ms_ <= 0 || waited_ >= "
@@ -1380,7 +1386,6 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
              "    }\n"
              "  }\n"
              "}\n";
-    cond = cond_code(post, sc);
   } else if (hw == Hw::Memory) {
     // phys is a qword table: its rows are the 8-aligned addresses, so a
     // range form has no meaningful stepping — only the = form compiles.

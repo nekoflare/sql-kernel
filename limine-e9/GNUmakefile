@@ -84,12 +84,18 @@ distro:
 	cp $(IMAGE_NAME).iso sql-os.iso
 
 .PHONY: run-distro
-run-distro: distro
+run-distro: distro sql-os.img
 	qemu-system-$(ARCH) \
-		$(QEMU_MACHINE_FLAGS) \
+		-M pc \
 		-cdrom sql-os.iso \
+		-drive file=sql-os.img,format=raw,if=ide,index=0,media=disk \
 		-boot d \
 		$(QEMUFLAGS)
+
+# Its disk: blank to begin with, and kept, by `make clean` too. The machine is
+# an old one (-M pc) because the kernel knows ATA by its ports, not AHCI.
+sql-os.img:
+	truncate -s 16M $@
 
 .PHONY: run
 run: edk2-ovmf-bins $(IMAGE_NAME).iso

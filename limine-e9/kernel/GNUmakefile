@@ -525,7 +525,7 @@ override SQLOS_DEPS := $(wildcard $(SQLOS_ROOT)/src/*.cpp $(SQLOS_ROOT)/include/
 SQL := program
 override SQL_program := program.sql
 override SQL_processes := kernel.sql font.sql list.sql switch.sql
-override SQL_shell := kernel.sql font.sql shell.sql switch.sql
+override SQL_shell := kernel.sql font.sql shell.sql disk.sql switch.sql
 override SQL_FILES := $(addprefix src/sql/,$(SQL_$(SQL)))
 ifeq ($(strip $(SQL_FILES)),)
     $(error SQL is program, processes or shell)

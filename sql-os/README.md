@@ -91,7 +91,7 @@ The test binary can also be run directly:
 
 ```sh
 ./build/sqlos_tests
-# OK: 149 tests, 353 checks
+# OK: 150 tests, 367 checks
 ```
 
 ## CLI
@@ -510,7 +510,7 @@ See `../limine-e9/README.md` for details.
    `SQLOS_INTERRUPTS=vector[:error[:address]],...` has the driver deliver
    interrupts once the program is done. `tests/shell_driver.cpp` goes further
    and runs the whole shell kernel as a program: it pretends the CPU, the
-   keyboard and the framebuffer, and types stdin at it.
+   keyboard, the framebuffer and an ATA disk, and types stdin at it.
 
 `tests/test_validate.cpp` covers the validator (catalog, contracts, types,
 recursive-CTE structure, issue positions).
@@ -541,7 +541,7 @@ sql-os/
 
 ## Status
 
-Validator and codegen v1 are complete and tested (149 tests, 353 checks),
+Validator and codegen v1 are complete and tested (150 tests, 367 checks),
 and the whole pipeline boots: `../limine-e9/` compiles an SQL program into
 a Limine kernel that writes port 0xE9 on real (emulated) hardware — boot
 tables, the pure-SQL page allocator, and virtual memory (SQL writes the

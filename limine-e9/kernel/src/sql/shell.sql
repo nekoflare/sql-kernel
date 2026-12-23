@@ -10,7 +10,8 @@
 --
 -- A step is a system call of the process SHELL, which does nothing else. So
 -- a long query is preempted like any program, and DELETE FROM process kills
--- the shell that is carrying it out.
+-- the shell that is carrying it out. disk.sql has what happens before the first
+-- prompt and after a statement: the tables are kept on a disk, if there is one.
 --
 -- A value is two columns, n and s, a number or a text, both NULL for NULL.
 -- So arithmetic on a text is NULL, not a trap: nothing typed here may be one.
@@ -59,9 +60,20 @@ CREATE TABLE sh (
   mode TEXT, line TEXT, error TEXT,
   at INT, state TEXT, clause TEXT, item INT, start INT, tuple INT,
   verb TEXT, tab TEXT, lim INT, keys INT, agg INT,
-  unit INT, pc INT, d INT, x INT, done INT
+  unit INT, pc INT, d INT, x INT, done INT,
+  quiet INT                             -- it is the disk that is typing
 );
-INSERT INTO sh (mode) VALUES ('idle');
+INSERT INTO sh (mode, quiet) VALUES ('boot', 0);
+
+-- Statements that aren't on the disk yet, or for good if there is none: then
+-- the oldest are given up when they get many, and `lost` is that some were.
+CREATE TABLE journal (id INT, text TEXT);
+CREATE TABLE disk (
+  present INT, sectors INT, ready INT,     -- ready: there is a database on it
+  made INT, seq INT, fresh INT,            -- its generation, its last record
+  lost INT, lba INT, kind TEXT, found INT  -- the sector being read, what it is
+);
+INSERT INTO disk VALUES (0, 0, 0, 0, 0, 0, 0, 0, NULL, 0);
 
 CREATE TABLE ch (i INT, c TEXT, class TEXT, pair INT);
 CREATE TABLE lexed (i INT, st TEXT, start INT);
@@ -102,7 +114,8 @@ INSERT INTO tab VALUES
   (1, 'tables', 'kernel'), (2, 'columns', 'kernel'), (3, 'process', 'live'),
   (4, 'program', 'kernel'), (5, 'frame', 'kernel'),
   (6, 'memory_map', 'kernel'), (7, 'boot_info', 'kernel'),
-  (8, 'clock', 'kernel'), (9, 'grammar', 'kernel'), (10, 'history', 'kernel');
+  (8, 'clock', 'kernel'), (9, 'grammar', 'kernel'), (10, 'history', 'kernel'),
+  (11, 'disk', 'kernel');
 INSERT INTO col VALUES
   ('tables', 0, 'name'), ('tables', 1, 'kind'),
   ('columns', 0, 'tab'), ('columns', 1, 'i'), ('columns', 2, 'name'),
@@ -119,7 +132,8 @@ INSERT INTO col VALUES
   ('clock', 0, 'tick'), ('clock', 1, 'booted'),
   ('grammar', 0, 'state'), ('grammar', 1, 'token'), ('grammar', 2, 'action'),
   ('grammar', 3, 'next'),
-  ('history', 0, 'id'), ('history', 1, 'text');
+  ('history', 0, 'id'), ('history', 1, 'text'),
+  ('disk', 0, 'sectors'), ('disk', 1, 'statements'), ('disk', 2, 'made');
 
 -- ----------------------------------------------------------- the grammar ---
 --
@@ -191,6 +205,7 @@ INSERT INTO rule VALUES
   (51, 'which', '#end', 'go', 'run', NULL),
 
   (52, 'create', 'table', 'go', 'new', NULL),
+  (90, 'create', 'database', 'verb', 'end', NULL),
   (53, 'new', '#name', 'tab', 'define', NULL),
   (54, 'define', '(', 'go', 'field', NULL),
   (55, 'field', '#name', 'column', 'type', NULL),
@@ -287,8 +302,8 @@ WHEN NEW.vector = 33 AND (SELECT value FROM scancode) = 28
     WHERE length(trim(text)) > 0;
   DELETE FROM history WHERE id <= (SELECT max(id) FROM history) - 100;
   DELETE FROM sh;
-  INSERT INTO sh (mode, line, state, item, tuple, keys, agg, d, x, done)
-    SELECT 'lex', text || ' ', 'start', 0, 0, 0, 0, 0, 0, 0 FROM input;
+  INSERT INTO sh (mode, quiet, line, state, item, tuple, keys, agg, d, x, done)
+    SELECT 'lex', 0, text || ' ', 'start', 0, 0, 0, 0, 0, 0, 0 FROM input;
   UPDATE input SET text = '', back = 0;
   UPDATE process SET state = 'READY'
     WHERE name = 'SHELL' AND state = 'WAITING';
@@ -619,6 +634,10 @@ WHEN (SELECT mode FROM step) = 'load' BEGIN
   INSERT INTO cell SELECT h.id, 'id', h.id, NULL FROM history h, sh WHERE sh.tab = 'history';
   INSERT INTO cell SELECT h.id, 'text', NULL, h.text FROM history h, sh WHERE sh.tab = 'history';
 
+  INSERT INTO cell SELECT 1, 'sectors', d.sectors, NULL FROM disk d, sh WHERE sh.tab = 'disk' AND d.present = 1;
+  INSERT INTO cell SELECT 1, 'statements', CASE d.ready WHEN 1 THEN d.seq END, NULL FROM disk d, sh WHERE sh.tab = 'disk' AND d.present = 1;
+  INSERT INTO cell SELECT 1, 'made', CASE d.ready WHEN 1 THEN d.made END, NULL FROM disk d, sh WHERE sh.tab = 'disk' AND d.present = 1;
+
   INSERT INTO rowset (row)
     SELECT cell.row FROM cell JOIN col c ON c.name = cell.col JOIN sh ON c.tab = sh.tab
     WHERE c.i = 0 AND sh.verb <> 'insert';
@@ -776,7 +795,8 @@ INSERT INTO help VALUES
   (7, 'SELECT * FROM process                         what is running'),
   (8, 'INSERT INTO process (name) VALUES (''HARE'')    start a program'),
   (9, 'UPDATE process SET weight = 9 WHERE pid = 2   give it more of the CPU'),
-  (10, 'DELETE FROM process WHERE pid = 2             kill it');
+  (10, 'DELETE FROM process WHERE pid = 2             kill it'),
+  (11, 'CREATE DATABASE                               keep tables on the disk');
 
 CREATE TRIGGER finish AFTER INSERT ON interrupt
 WHEN (SELECT mode FROM step) = 'finish' BEGIN
@@ -795,7 +815,7 @@ WHEN (SELECT mode FROM step) = 'finish' BEGIN
                     ELSE result.item END;
 
   -- insert
-  UPDATE sh SET error = 'the disk is full; there is no disk'
+  UPDATE sh SET error = 'there is no room for more: 1000 values at most, in all tables'
     WHERE verb = 'insert' AND tab <> 'process' AND
       (SELECT count(*) FROM stored) + tuple * (SELECT count(*) FROM col c, sh s
                                                WHERE c.tab = s.tab) > 1000;
@@ -884,6 +904,34 @@ WHEN (SELECT mode FROM step) = 'finish' BEGIN
   UPDATE console SET line = 0 WHERE (SELECT verb FROM sh) = 'clear';
 
   INSERT INTO out SELECT h.i, 0, h.text, 12632256 FROM help h, sh WHERE sh.verb = 'help';
+
+  -- create database: disk.sql looks at the disk first.
+  UPDATE sh SET error = CASE
+      WHEN (SELECT present FROM disk) = 0 THEN 'there is no disk'
+      WHEN (SELECT ready FROM disk) = 1 THEN 'there is a database on it already'
+      ELSE 'too much was said before: make it before the tables' END
+    WHERE verb = 'database' AND ((SELECT present FROM disk) = 0
+      OR (SELECT ready FROM disk) = 1 OR (SELECT lost FROM disk) = 1);
+  UPDATE disk SET lba = 0
+    WHERE (SELECT verb FROM sh WHERE error IS NULL) = 'database';
+  UPDATE sh SET mode = 'blank' WHERE verb = 'database' AND error IS NULL;
+
+  -- What changed the tables is remembered, for the disk. When none are left
+  -- there is nothing to remember, and a database starts over.
+  INSERT INTO journal
+    SELECT coalesce((SELECT max(id) FROM journal), 0) + 1, trim(sh.line) FROM sh
+    WHERE sh.quiet = 0 AND sh.error IS NULL AND sh.tab <> 'process'
+      AND (sh.verb IN ('insert', 'create', 'drop')
+        OR (sh.verb IN ('update', 'delete') AND (SELECT count(*) FROM rowset) > 0));
+  UPDATE disk SET lost = 1 WHERE (SELECT count(*) FROM journal) > 500;
+  DELETE FROM journal WHERE (SELECT lost FROM disk) = 1;
+  UPDATE disk SET lost = 0, made = made + ready, fresh = ready, seq = seq * (1 - ready)
+    WHERE (SELECT count(*) FROM sh WHERE verb = 'drop' AND quiet = 0 AND error IS NULL) = 1
+      AND (SELECT count(*) FROM tab WHERE kind = 'user') = 0;
+  DELETE FROM journal
+    WHERE (SELECT count(*) FROM sh WHERE verb = 'drop' AND quiet = 0 AND error IS NULL) = 1
+      AND (SELECT count(*) FROM tab WHERE kind = 'user') = 0;
+  DELETE FROM out WHERE (SELECT quiet FROM sh) = 1;
 END;
 
 -- One row, and at the end how many there were. Which one: of the rows left,
@@ -943,8 +991,7 @@ END;
 
 CREATE TRIGGER done AFTER INSERT ON interrupt
 WHEN (SELECT mode FROM sh) = 'done' BEGIN
-  UPDATE sh SET mode = 'idle';
-  UPDATE input SET dirty = 1;
+  UPDATE sh SET mode = 'settle';
 END;
 
 -- There is always a shell.

@@ -1,12 +1,17 @@
 // Runs a kernel made of limine-e9/kernel/src/sql/ (the shell one) as an
-// ordinary program: memory, the framebuffer in it, the keyboard controller
-// and the CPU are pretended, everything else is the kernel's own SQL.
+// ordinary program: memory, the framebuffer in it, the keyboard controller,
+// a disk and the CPU are pretended, everything else is the kernel's own SQL.
 //
 // Every line of stdin is typed, and what the shell prints for it goes to
 // stdout. A trap kills this program with SIGILL, as it would the machine.
+// SQLOS_DISK names a file that is the disk of the first ATA controller; the
+// next run finds what this one left on it. SQLOS_DISK_WRITES=N has it fail
+// every write after the first N.
 // Build with -DSQLOS_HOSTED -DSQLOS_PHYS_BYTES=0x1000000.
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <string>
@@ -104,6 +109,83 @@ void type(char c) {
   }
 }
 
+// The first ATA controller's first drive, by its ports: IDENTIFY, READ and
+// WRITE SECTORS of one sector, FLUSH CACHE.
+struct Drive {
+  std::FILE* file = nullptr;
+  long sectors = 0;
+  long writes_left = -1;  // -1: no limit
+  unsigned char regs[8] = {};
+  unsigned char status = 0x40;
+  unsigned char data[512] = {};
+  int at = 512;
+  bool writing = false;
+  int busy = 0;  // how often it still says so before anything else
+
+  long lba() const {
+    return regs[3] | regs[4] << 8 | regs[5] << 16 | (regs[6] & 15L) << 24;
+  }
+  void fail() { status = 0x41; at = 512; }
+  void ready(bool write) { status = 0x48; at = 0; writing = write; }
+  void command(int c) {
+    status = 0x40;
+    busy = 3;
+    if (c == 0xec) {
+      std::memset(data, 0, sizeof data);
+      for (int k = 0; k < 4; ++k) {
+        data[120 + k] = static_cast<unsigned char>(sectors >> (8 * k));
+      }
+      ready(false);
+    } else if (c == 0x20 || c == 0x30) {
+      if (regs[2] != 1 || lba() >= sectors) return fail();
+      if (c == 0x30) return ready(true);
+      std::fseek(file, lba() * 512, SEEK_SET);
+      if (std::fread(data, 1, 512, file) != 512) return fail();
+      ready(false);
+    } else if (c == 0xe7) {
+      std::fflush(file);
+    } else {
+      fail();
+    }
+  }
+  unsigned read_word() {
+    if (at >= 512 || writing || busy > 0) return 0xffff;
+    const unsigned v = data[at] | data[at + 1] << 8;
+    if ((at += 2) == 512) status = 0x40;
+    return v;
+  }
+  void write_word(unsigned v) {
+    if (at >= 512 || !writing) return;
+    data[at] = static_cast<unsigned char>(v);
+    data[at + 1] = static_cast<unsigned char>(v >> 8);
+    if ((at += 2) < 512) return;
+    if (writes_left == 0) return fail();
+    if (writes_left > 0) --writes_left;
+    std::fseek(file, lba() * 512, SEEK_SET);
+    status = std::fwrite(data, 1, 512, file) == 512 ? 0x40 : 0x41;
+    busy = 3;
+  }
+  // While it is busy its registers are not to be written, as on real ones.
+  int read_status() { return busy > 0 ? (--busy, 0xd0) : status; }
+};
+Drive drive;
+
+bool drive_in(sqlos::u16 port, sqlos::u64* value) {
+  if (port < 0x1f0 || port > 0x1f7) return false;
+  *value = port == 0x1f0 ? drive.read_word()
+           : port == 0x1f7 ? drive.read_status() : drive.regs[port - 0x1f0];
+  return true;
+}
+bool drive_out(sqlos::u16 port, sqlos::u64 value) {
+  if (port == 0x3f6) return true;
+  if (port < 0x1f0 || port > 0x1f7) return false;
+  if (drive.busy > 0) return true;
+  if (port == 0x1f0) drive.write_word(static_cast<unsigned>(value));
+  else if (port == 0x1f7) drive.command(static_cast<int>(value));
+  else drive.regs[port - 0x1f0] = static_cast<unsigned char>(value);
+  return true;
+}
+
 void fill_boot_tables() {
   sqlos::MemoryMapStore& map = sqlos::g_memory_map;
   const struct { long long base, length; const char* type; } regions[] = {
@@ -134,6 +216,17 @@ void fill_boot_tables() {
 
 int main() {
   fill_boot_tables();
+  if (const char* path = std::getenv("SQLOS_DISK")) {
+    drive.file = std::fopen(path, "r+b");
+    if (drive.file == nullptr) return 2;
+    std::fseek(drive.file, 0, SEEK_END);
+    drive.sectors = std::ftell(drive.file) / 512;
+    if (const char* n = std::getenv("SQLOS_DISK_WRITES")) {
+      drive.writes_left = std::atol(n);
+    }
+    sqlos::g_hosted_device_in = drive_in;
+    sqlos::g_hosted_device_out = drive_out;
+  }
   Value* cpu = &sqlos::g_cpu.c0[0];
   for (int k = 0; k < 21; ++k) cpu[k] = Value::i(0);
   cpu[20] = Value::i(kRoot);

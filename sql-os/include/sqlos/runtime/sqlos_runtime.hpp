@@ -328,8 +328,15 @@ inline u32 g_hosted_kb_head = 0;
 inline u32 g_hosted_kb_count = 0;
 inline bool g_hosted_kb_active = false;
 
+// A driver that pretends a whole device sets these: a port it knows is its
+// own (true), all others behave as above.
+inline bool (*g_hosted_device_in)(u16 port, u64* value) = nullptr;
+inline bool (*g_hosted_device_out)(u16 port, u64 value) = nullptr;
+
 inline u8 inb(u16 port) {
   g_hosted_in_port = port;
+  u64 device = 0;
+  if (g_hosted_device_in && g_hosted_device_in(port, &device)) return (u8)device;
   if (g_hosted_kb_active) {
     if (port == 0x64) return g_hosted_kb_count > 0 ? 1 : 0;
     if (port == 0x60) {
@@ -344,6 +351,8 @@ inline u8 inb(u16 port) {
 }
 inline u16 inw(u16 port) {
   g_hosted_in_port = port;
+  u64 device = 0;
+  if (g_hosted_device_in && g_hosted_device_in(port, &device)) return (u16)device;
   return (u16)g_hosted_in_value;
 }
 inline u32 inl(u16 port) {
@@ -351,11 +360,13 @@ inline u32 inl(u16 port) {
   return (u32)g_hosted_in_value;
 }
 inline void outb(u16 port, u8 v) {
+  if (g_hosted_device_out && g_hosted_device_out(port, v)) return;
   g_hosted_out_port = port;
   g_hosted_out_value = v;
   ++g_hosted_out_count;
 }
 inline void outw(u16 port, u16 v) {
+  if (g_hosted_device_out && g_hosted_device_out(port, v)) return;
   g_hosted_out_port = port;
   g_hosted_out_value = v;
   ++g_hosted_out_count;

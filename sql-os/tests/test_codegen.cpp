@@ -999,15 +999,28 @@ TEST(compile_processes) {
 }
 TEST(compile_shell) {
   CHECK_COMPILES(
-      kernel_sql({"kernel.sql", "font.sql", "shell.sql", "switch.sql"}),
+      kernel_sql({"kernel.sql", "font.sql", "shell.sql", "disk.sql", "switch.sql"}),
       "shell");
 }
 
 // The shell itself, on a pretended machine (see shell_driver.cpp).
+TEST(run_wait_for_value) {
+  // A condition on the value read keeps the read waiting, like any other.
+  CHECK_RUNS("SELECT value FROM io_8_read WHERE port = 503 AND wait = 7 "
+             "AND value & 128 = 0;",
+             "wait_value", "SLEEP 7 (x7)", "208");
+  CHECK_RUNS("SELECT value FROM io_8_read WHERE port = 503 AND wait = 7 "
+             "AND value & 128 = 0;",
+             "wait_value_met", "80", "80");
+  // Without a budget it is a filter on the one attempt there is.
+  CHECK_RUNS("SELECT value FROM io_8_read WHERE port = 503 AND value = 1;",
+             "wait_value_once", "", "208");
+}
+
 TEST(run_shell) {
   ++::testing::check_count();
   const EmitOutcome o = emit_program(
-      kernel_sql({"kernel.sql", "font.sql", "shell.sql", "switch.sql"}));
+      kernel_sql({"kernel.sql", "font.sql", "shell.sql", "disk.sql", "switch.sql"}));
   CHECK(o.generated);
   const std::string base = temp_dir() + "/run_shell";
   CHECK(write_file(base + ".gen.cpp", o.code));
@@ -1086,6 +1099,32 @@ TEST(run_shell) {
       "IDLE\n"
       "SHELL\n"
       "2 rows\n"));
+
+  // With a disk: what is on it after CREATE DATABASE is there at the next
+  // start, and one that has something on it is left as it is.
+  const auto boot = [&](const std::string& disk, const std::string& input) {
+    CHECK(write_file(base + ".in", input));
+    (void)run_cmd("SQLOS_DISK=" + shell_quote(disk) + " " +
+                      shell_quote(base + ".prog") + " < " +
+                      shell_quote(base + ".in") + " > " +
+                      shell_quote(base + ".out"), base + ".run.log");
+    return read_file(base + ".out");
+  };
+  const std::string disk = base + ".disk";
+  CHECK(write_file(disk, std::string(512 * 512, '\0')));
+  (void)boot(disk, "create table cat (name, age)\ncreate database\n"
+                   "insert into cat values ('it''s Miso', 3), ('Tofu', null)\n"
+                   "update cat set age = age + 1\n");
+  const std::string again = boot(disk, "select * from cat\n");
+  CHECK(again.find("3 statements said again\n") != std::string::npos);
+  CHECK(again.find("it's Miso     4\nTofu       null\n2 rows\n") !=
+        std::string::npos);
+  std::string foreign(512 * 512, '\0');
+  foreign[1080] = 'S';  // where ext2 has its magic number
+  CHECK(write_file(disk, foreign));
+  CHECK(boot(disk, "create database\ncreate table t (a)\n")
+            .find("it has to be blank") != std::string::npos);
+  CHECK(read_file(disk) == foreign);
 }
 
 TEST(refusals_wait) {
