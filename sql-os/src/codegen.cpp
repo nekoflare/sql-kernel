@@ -297,6 +297,8 @@ struct EffCol {
 struct ScanLevel {
   std::string open;  // "for (...) {"
   std::string cond;  // what can be decided once this loop has its row
+  std::string storage;  // the table it walks, and with which variable
+  std::string loop;
 };
 
 // How one ORDER BY item sorts.
@@ -318,6 +320,9 @@ struct SelectParts {
 
   bool aggregate = false;  // rows[0] is emitted once, after the loops
   std::string accumulate;  // ... and this runs for every input row
+  std::string groups;      // GROUP BY: "for (...) {" over the groups instead
+  std::string having;
+  std::string number;      // row_number(): runs for every row there will be
 
   std::string buffer;          // ORDER BY: storage the rows are sorted in
   std::vector<SortKey> keys;   // its columns after the row's own
@@ -478,8 +483,23 @@ class Generator {
   struct AggregateContext {
     std::string declare;     // one Agg for each call
     std::string accumulate;  // run for every input row
+    std::string group;       // GROUP BY: the variable that has the group
+    std::vector<std::pair<const sql::Expr*, std::string>> keys;
   };
   AggregateContext* aggregate_ = nullptr;
+
+  // Set while a select list is generated: where row_number() counts.
+  struct NumberContext {
+    std::string* declare;
+    std::string* count;
+  };
+  NumberContext* number_ = nullptr;
+
+  bool same_expr(const sql::Expr& a, const sql::Expr& b, const Scope& sc);
+  void index_join(const std::vector<const sql::Expr*>& conditions,
+                  const Scope& sc, const std::string& storage,
+                  const std::string& loop, std::string* pre,
+                  std::string* open);
 
   struct Trigger {
     std::string when;                // "" = always
@@ -1005,6 +1025,7 @@ std::string Generator::render(const SelectParts& p, const Consumer& to) {
   if (p.aggregate) {
     code += p.accumulate;
   } else {
+    code += p.number;
     for (std::size_t i = 0; i < p.rows.size(); ++i) {
       code += p.buffer.empty() ? emit(p.rows[i])
                                : collect(p.rows[i], p.key_rows[i]);
@@ -1013,7 +1034,15 @@ std::string Generator::render(const SelectParts& p, const Consumer& to) {
   if (!p.cond_open.empty()) code += "}\n";
   code += p.tail;
   code += closers;
-  if (p.aggregate) code += emit(p.rows[0]);
+  if (p.aggregate) {
+    code += p.groups;
+    if (!p.having.empty()) code += "if (" + p.having + ") {\n";
+    code += p.number;
+    code += p.buffer.empty() ? emit(p.rows[0])
+                             : collect(p.rows[0], p.key_rows[0]);
+    if (!p.having.empty()) code += "}\n";
+    if (!p.groups.empty()) code += "}\n";
+  }
   if (!p.buffer.empty()) {
     const std::string& b = p.buffer;
     const std::size_t width = p.rows[0].size();
@@ -1158,6 +1187,110 @@ bool has_aggregate(const sql::Expr& e) {
          (e.else_result && has_aggregate(*e.else_result));
 }
 
+bool has_subquery(const sql::Expr& e) {
+  if (e.subquery != nullptr || e.over != nullptr) return true;
+  for (const auto* list : {&e.args, &e.results}) {
+    for (const sql::ExprPtr& a : *list) {
+      if (a && has_subquery(*a)) return true;
+    }
+  }
+  return (e.operand && has_subquery(*e.operand)) ||
+         (e.else_result && has_subquery(*e.else_result));
+}
+
+// Whether two expressions are the same one, written differently at most in
+// how their columns are qualified.
+bool Generator::same_expr(const sql::Expr& a, const sql::Expr& b,
+                          const Scope& sc) {
+  if (a.kind != b.kind || has_subquery(a) || has_subquery(b)) return false;
+  if (a.kind == K::ColumnRef) {
+    if (binding_of(a, sc) < 0 || binding_of(b, sc) < 0) return false;
+    const Scoped<AggregateContext*> plain(&aggregate_, nullptr);
+    return resolve_column(a, sc) == resolve_column(b, sc);
+  }
+  if (a.literal != b.literal || a.name != b.name ||
+      lower(join_dot(a.parts)) != lower(join_dot(b.parts)) ||
+      a.type_name != b.type_name || a.negated != b.negated ||
+      a.distinct != b.distinct || a.star != b.star) {
+    return false;
+  }
+  const auto same = [&](const sql::ExprPtr& x, const sql::ExprPtr& y) {
+    if (!x || !y) return !x && !y;
+    return same_expr(*x, *y, sc);
+  };
+  const auto all = [&](const std::vector<sql::ExprPtr>& x,
+                       const std::vector<sql::ExprPtr>& y) {
+    if (x.size() != y.size()) return false;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      if (!same(x[i], y[i])) return false;
+    }
+    return true;
+  };
+  return all(a.args, b.args) && all(a.results, b.results) &&
+         same(a.operand, b.operand) && same(a.else_result, b.else_result);
+}
+
+// A loop inside another one, whose table has to equal something known by
+// then: only the rows that do are walked, by an index made when it is first
+// needed. The conditions are still tested, so this changes nothing but time.
+void Generator::index_join(const std::vector<const sql::Expr*>& conditions,
+                           const Scope& sc, const std::string& storage,
+                           const std::string& loop, std::string* pre,
+                           std::string* open) {
+  std::vector<std::string> cols;
+  std::vector<std::string> keys;
+  const std::string suffix = "[" + loop + "]";
+  const auto own = [&](const sql::Expr& e) {
+    // The storage's column if `e` is one of this loop's, or "".
+    if (e.kind != K::ColumnRef || binding_of(e, sc) < 0) return std::string();
+    const std::string code = resolve_column(e, sc);
+    if (code.size() <= suffix.size() ||
+        code.compare(code.size() - suffix.size(), suffix.size(), suffix) != 0) {
+      return std::string();
+    }
+    return code.substr(0, code.size() - suffix.size());
+  };
+  for (const sql::Expr* e : conditions) {
+    if (e->kind != K::Binary || e->name != "=" || cols.size() == 8 ||
+        has_subquery(*e)) {
+      continue;
+    }
+    for (int side = 0; side < 2; ++side) {
+      const std::string col = own(*e->args[static_cast<std::size_t>(side)]);
+      if (col.empty()) continue;
+      const sql::Expr& other = *e->args[static_cast<std::size_t>(1 - side)];
+      bool inner = false;
+      visit_columns(other, [&](const sql::Expr& ref) {
+        if (!own(ref).empty()) inner = true;
+      });
+      if (inner) continue;
+      cols.push_back(col);
+      keys.push_back(gen_expr(other, sc));
+      break;
+    }
+  }
+  if (cols.empty()) return;
+  const std::string jx = "jx" + std::to_string(next_id()) + "_";
+  const std::string width = std::to_string(cols.size());
+  *pre += "static sqlos::JoinIndex " + jx + ";\n";
+  *pre += "bool " + jx + "built = false;\n";
+  std::string code = "if (!" + jx + "built) {\n";
+  code += "  const sqlos::Value* const cols_[] = {";
+  for (std::size_t k = 0; k < cols.size(); ++k) {
+    code += (k == 0 ? "" : ", ") + cols[k];
+  }
+  code += "};\n  " + jx + ".build(cols_, " + width + ", " + storage +
+          ".count);\n  " + jx + "built = true;\n}\n";
+  code += "const sqlos::Value " + jx + "key[] = {";
+  for (std::size_t k = 0; k < keys.size(); ++k) {
+    code += (k == 0 ? "" : ", ") + keys[k];
+  }
+  code += "};\nfor (sqlos::u32 " + loop + " = " + jx + ".first(" + jx +
+          "key, " + width + "); " + loop + " != sqlos::kNoRow; " + loop +
+          " = " + jx + ".next[" + loop + "]) {\n";
+  *open = code;
+}
+
 SelectParts Generator::plan_select(const sql::SelectStatement& s,
                                    const Scope& outer, const Binding* preset) {
   SelectParts p;
@@ -1165,8 +1298,8 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
   // Statement features outside the compiler's surface.
   if (!s.with.empty()) refuse("nested WITH clause");
   if (s.distinct || !s.distinct_on.empty()) refuse("DISTINCT");
-  if (s.group_all || s.group_distinct || !s.group_by.empty()) refuse("GROUP BY");
-  if (s.having) refuse("HAVING");
+  if (s.group_all) refuse("GROUP BY ALL");
+  if (s.group_distinct) refuse("GROUP BY DISTINCT");
   if (!s.set_op.empty()) refuse("set operation " + s.set_op);
   if (preset != nullptr) {
     // They would apply to each step, not to the whole recursion.
@@ -1178,6 +1311,7 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
   // aggregate around it is not its business.
   const Scoped<std::string*> hoist(&hoist_, &p.pre);
   const Scoped<AggregateContext*> no_aggregate(&aggregate_, nullptr);
+  const Scoped<NumberContext*> no_number(&number_, nullptr);
 
   Scope sc = outer;
 
@@ -1201,7 +1335,7 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
     p.levels.push_back({"for (sqlos::u32 " + loop + " = 0, " + end + " = " +
                             storage + ".count; " + loop + " < " + end + "; ++" +
                             loop + ") {\n",
-                        ""});
+                        "", storage, loop});
   };
 
   {
@@ -1321,6 +1455,11 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
   }
   for (std::size_t i = 0; i < at_level.size(); ++i) {
     p.levels[i].cond = cond_code(at_level[i], sc);
+    // (A recursive term's prologue runs for each row, so it would be no use.)
+    if (i > 0 && preset == nullptr) {
+      index_join(at_level[i], sc, p.levels[i].storage, p.levels[i].loop,
+                 &p.pre, &p.levels[i].open);
+    }
   }
 
   std::string cond;
@@ -1455,10 +1594,54 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
   for (const sql::SelectItem& item : s.columns) {
     if (has_aggregate(item.expr)) p.aggregate = true;
   }
-  if (p.aggregate) {
-    if (preset != nullptr) refuse("aggregate in a recursive term");
-    aggregate_ = &aggregate;  // undone with `no_aggregate`
+  if (!s.group_by.empty() || s.having) p.aggregate = true;
+  if (p.aggregate && preset != nullptr) refuse("aggregate in a recursive term");
+  if (!s.group_by.empty()) {
+    const std::string id = std::to_string(next_id());
+    const std::string width = std::to_string(s.group_by.size());
+    aggregate.group = "g" + id + "_";
+    std::string keys;
+    for (std::size_t k = 0; k < s.group_by.size(); ++k) {
+      // An output column's number or name is what that column is.
+      const sql::Expr* key = &s.group_by[k];
+      if (key->kind == K::Literal &&
+          std::holds_alternative<long long>(key->literal)) {
+        const long long at = std::get<long long>(key->literal);
+        if (at < 1 || at > static_cast<long long>(s.columns.size())) {
+          refuse("GROUP BY position after '*'");
+        }
+        key = &s.columns[static_cast<std::size_t>(at - 1)].expr;
+      } else if (key->kind == K::ColumnRef && key->parts.size() == 1 &&
+                 binding_of(*key, sc) < 0) {
+        for (const sql::SelectItem& item : s.columns) {
+          if (lower(item.alias) == lower(key->parts[0])) {
+            key = &item.expr;
+            break;
+          }
+        }
+      }
+      if (key->kind == K::Star) refuse("GROUP BY position of '*'");
+      if (has_aggregate(*key)) refuse("aggregate function in GROUP BY");
+      keys += (k == 0 ? "" : ", ") + gen_expr(*key, sc);
+      aggregate.keys.push_back(
+          {key, "gk" + id + "_[" + std::to_string(k) + "][" + aggregate.group +
+                    "]"});
+    }
+    aggregate.declare = "static sqlos::Value gk" + id + "_[" + width +
+                        "][SQLOS_TABLE_CAP];\nstatic sqlos::GroupIndex gx" +
+                        id + "_;\ngx" + id + "_.clear();\n";
+    aggregate.accumulate =
+        "bool fresh_ = false;\nconst sqlos::Value key_[] = {" + keys +
+        "};\nconst sqlos::u32 " + aggregate.group + " = gx" + id +
+        "_.find(key_, " + width + ", gk" + id + "_, &fresh_);\n(void)" +
+        aggregate.group + ";\n";
+    p.groups = "for (sqlos::u32 " + aggregate.group + " = 0; " +
+               aggregate.group + " < gx" + id + "_.count; ++" +
+               aggregate.group + ") {\n";
   }
+  if (p.aggregate) aggregate_ = &aggregate;  // undone with `no_aggregate`
+  NumberContext number{&p.pre, &p.number};
+  if (preset == nullptr) number_ = &number;  // undone with `no_number`
 
   std::vector<std::string> cells;
   for (const sql::SelectItem& item : s.columns) {
@@ -1484,10 +1667,20 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
   }
   if (cells.size() > 64) refuse("rows with more than 64 columns");
   p.rows.push_back(std::move(cells));
+  number_ = nullptr;
+  if (s.having) {
+    visit_columns(*s.having, [&](const sql::Expr& ref) {
+      if (binding_of(ref, sc) < 0 && !(in_trigger_ && ref.parts.size() >= 2)) {
+        refuse("HAVING over the output column " + q(join_dot(ref.parts)));
+      }
+    });
+    p.having = cond_code({s.having.get()}, sc);
+  }
+  if (p.groups.empty()) aggregate_ = nullptr;
+  plan_tail(s, sc, &p);
   aggregate_ = nullptr;
   p.pre += aggregate.declare;
   p.accumulate = aggregate.accumulate;
-  plan_tail(s, sc, &p);
   return p;
 }
 
@@ -1496,7 +1689,9 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
 void Generator::plan_tail(const sql::SelectStatement& s, const Scope& sc,
                           SelectParts* p) {
   if (!s.order_by.empty()) {
-    if (p->aggregate) refuse("ORDER BY with an aggregate function");
+    if (p->aggregate && p->groups.empty()) {
+      refuse("ORDER BY with an aggregate function");
+    }
     p->key_rows.resize(p->rows.size());
     for (const sql::OrderByItem& item : s.order_by) {
       SortKey key;
@@ -2029,6 +2224,8 @@ std::string Generator::gen_update(const sql::UpdateStatement& s) {
            ".count; ++" + var + ") {\n";
   };
   std::vector<std::string> loops = {add_scan(*cg, rel_key, loop)};
+  std::string from_storage;
+  std::string from_loop;
   if (!s.from.empty()) {
     // UPDATE t SET ... FROM u WHERE ...: each row of t takes its values from
     // the first row of u that matches.
@@ -2043,8 +2240,10 @@ std::string Generator::gen_update(const sql::UpdateStatement& s) {
     if (from == nullptr) refuse("UPDATE ... FROM a hardware table");
     if (from->storage == cg->storage) refuse("UPDATE ... FROM the same table");
     if (!r.column_aliases.empty()) refuse("column aliases in UPDATE ... FROM");
-    loops.push_back(add_scan(*from, lower(r.alias.empty() ? r.name : r.alias),
-                             "i" + std::to_string(next_id()) + "_"));
+    from_storage = from->storage;
+    from_loop = "i" + std::to_string(next_id()) + "_";
+    loops.push_back(add_scan(
+        *from, lower(r.alias.empty() ? r.name : r.alias), from_loop));
   }
 
   std::string pre;
@@ -2061,6 +2260,9 @@ std::string Generator::gen_update(const sql::UpdateStatement& s) {
   std::string code;
   std::string closers;
   for (std::size_t i = 0; i < loops.size(); ++i) {
+    if (i > 0) {
+      index_join(conditions[i], sc, from_storage, from_loop, &pre, &loops[i]);
+    }
     code += loops[i];
     closers += "}\n";
     const std::string cond = cond_code(conditions[i], sc);
@@ -2281,8 +2483,15 @@ std::string Generator::gen_aggregate(const sql::Expr& e, const Scope& sc) {
   }
   if (e.distinct) refuse("DISTINCT in an aggregate function");
   AggregateContext* const context = aggregate_;
-  const std::string var = "agg" + std::to_string(next_id()) + "_";
-  context->declare += "sqlos::Agg " + var + ";\n";
+  std::string var = "agg" + std::to_string(next_id()) + "_";
+  if (context->group.empty()) {
+    context->declare += "sqlos::Agg " + var + ";\n";
+  } else {
+    context->declare +=
+        "static sqlos::Agg " + var + "[SQLOS_TABLE_CAP];\n";
+    var += "[" + context->group + "]";
+    context->accumulate += "if (fresh_) " + var + " = sqlos::Agg();\n";
+  }
   if (e.star) {
     context->accumulate += "sqlos::agg_count_row(" + var + ");\n";
     return "sqlos::agg_count_result(" + var + ")";
@@ -2292,6 +2501,7 @@ std::string Generator::gen_aggregate(const sql::Expr& e, const Scope& sc) {
   }
   // The argument is a row's: columns are fine there, aggregates are not.
   const Scoped<AggregateContext*> row(&aggregate_, nullptr);
+  const Scoped<NumberContext*> no_number(&number_, nullptr);
   const std::string arg = gen_expr(*e.args[0], sc);
   const std::string add = fn == "avg" ? "sum" : fn;
   context->accumulate +=
@@ -2304,6 +2514,14 @@ std::string Generator::gen_aggregate(const sql::Expr& e, const Scope& sc) {
 std::string Generator::gen_call(const sql::Expr& e, const Scope& sc) {
   if (e.parts.empty()) internal("unnamed function call");
   const std::string fn = lower(e.parts.back());
+  if (fn == "row_number" && e.over != nullptr && e.over->order_by.empty() &&
+      e.over->partition_by.empty() && e.over->frame_type.empty()) {
+    if (number_ == nullptr) refuse("row_number() outside a select list");
+    const std::string var = "rn" + std::to_string(next_id()) + "_";
+    *number_->declare += "sqlos::i64 " + var + " = 0;\n";
+    *number_->count += "++" + var + ";\n";
+    return "sqlos::Value::i(" + var + ")";
+  }
   if (e.over != nullptr) refuse("window function");
   if (is_aggregate_name(fn)) return gen_aggregate(e, sc);
   if (e.star) refuse("star in expression");
@@ -2450,6 +2668,11 @@ std::string Generator::gen_scalar_subquery(const sql::Expr& e,
 }
 
 std::string Generator::gen_expr(const sql::Expr& e, const Scope& sc) {
+  if (aggregate_ != nullptr) {
+    for (const auto& key : aggregate_->keys) {
+      if (same_expr(e, *key.first, sc)) return key.second;
+    }
+  }
   switch (e.kind) {
     case K::Literal: {
       if (std::holds_alternative<std::nullptr_t>(e.literal)) {

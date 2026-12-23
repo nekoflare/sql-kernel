@@ -434,10 +434,20 @@ TEST(refusals_select) {
                     "SELECT id AS k FROM users ORDER BY k + 1;",
                 "not yet compiled: ORDER BY expression over the output");
   CHECK_REFUSED(std::string(kSchema) +
-                    "SELECT age, count(*) FROM users GROUP BY age;",
-                "not yet compiled: GROUP BY");
-  CHECK_REFUSED(std::string(kSchema) + "SELECT age FROM users HAVING age > 1;",
-                "not yet compiled: HAVING");
+                    "SELECT id, count(*) FROM users GROUP BY age;",
+                "not yet compiled: column 'id' next to an aggregate");
+  CHECK_REFUSED(std::string(kSchema) +
+                    "SELECT age AS a FROM users GROUP BY age HAVING a > 1;",
+                "not yet compiled: HAVING over the output column 'a'");
+  CHECK_REFUSED(std::string(kSchema) +
+                    "SELECT count(*) FROM users GROUP BY 1;",
+                "not yet compiled: aggregate function in GROUP BY");
+  CHECK_REFUSED(std::string(kSchema) +
+                    "SELECT id FROM users WHERE row_number() OVER () = 1;",
+                "not yet compiled: row_number() outside a select list");
+  CHECK_REFUSED(std::string(kSchema) +
+                    "SELECT row_number() OVER (ORDER BY id) FROM users;",
+                "not yet compiled: window function");
   CHECK_REFUSED(std::string(kSchema) + "SELECT DISTINCT age FROM users;",
                 "not yet compiled: DISTINCT");
   CHECK_REFUSED(std::string(kSchema) +
@@ -499,9 +509,8 @@ TEST(refusals_dml) {
 
 TEST(refusals_ddl) {
   CHECK_REFUSED(std::string(kSchema) +
-                    "CREATE TABLE tt AS SELECT age, count(*) FROM users "
-                    "GROUP BY age;",
-                "not yet compiled: GROUP BY");
+                    "CREATE TABLE tt AS SELECT DISTINCT age FROM users;",
+                "not yet compiled: DISTINCT");
   CHECK_REFUSED(std::string(kSchema) +
                     "CREATE TABLE tt AS WITH d AS (SELECT 1) SELECT 1;",
                 "not yet compiled: nested WITH clause");
@@ -872,6 +881,60 @@ TEST(run_aggregates) {
                  "SELECT id FROM p WHERE age = (SELECT min(age) FROM p);"
                  "SELECT count(*), count(item) FROM p, o;",
              "aggregates", "3|2|56|ada|36|28|16\n0|NULL\n3\n9|9", "");
+}
+
+TEST(run_group_by) {
+  const std::string t =
+      "CREATE TABLE t (k TEXT, a INT, b INT); INSERT INTO t VALUES "
+      "('x', 1, 10), ('y', 2, 20), ('x', 3, NULL), (NULL, 4, 40), "
+      "('y', 2, 60), (NULL, 5, 50);";
+  CHECK_RUNS(t + "SELECT k, count(*), sum(b), min(a) FROM t GROUP BY k;"
+                 "SELECT upper(t.k) || '!', max(a) - 1 FROM t WHERE k IS NOT "
+                 "NULL GROUP BY upper(k);"
+                 "SELECT a % 2 AS odd, count(*) FROM t GROUP BY odd "
+                 "ORDER BY 2 DESC, odd LIMIT 1;"
+                 "SELECT a FROM t GROUP BY 1 HAVING count(b) > 1 OR a > 4 "
+                 "ORDER BY sum(b);"
+                 "SELECT count(*) FROM t WHERE a > 9 GROUP BY k;"
+                 "SELECT count(*) FROM t HAVING count(*) > 9;"
+                 "SELECT count(*) FROM t HAVING count(*) > 5;",
+             "group_by",
+             "x|2|10|1\ny|2|80|2\nNULL|2|90|4\nX!|2\nY!|1\n0|3\n5\n2\n6", "");
+  // Into its own table, and with more groups than fit in one hash bucket.
+  CHECK_RUNS(t + "INSERT INTO t SELECT k, sum(a), 0 FROM t GROUP BY k;"
+                 "SELECT * FROM t WHERE b = 0;"
+                 "CREATE TABLE n (i INT); INSERT INTO n WITH RECURSIVE c(i) AS "
+                 "(SELECT 0 UNION ALL SELECT i + 1 FROM c WHERE i < 999) "
+                 "SELECT i FROM c;"
+                 "CREATE TABLE g AS SELECT i / 2 AS h, sum(i) AS s FROM n "
+                 "GROUP BY i / 2;"
+                 "SELECT count(*), sum(s), max(h) FROM g;",
+             "group_by_self", "x|4|0\ny|4|0\nNULL|9|0\n500|499500|499", "");
+}
+
+TEST(run_row_number) {
+  CHECK_RUNS("CREATE TABLE t (v INT); INSERT INTO t VALUES (3), (1), (2), (1);"
+             "SELECT row_number() OVER () + 10 AS n, v FROM t WHERE v < 3 "
+             "ORDER BY n DESC;"
+             "SELECT row_number() OVER (), v, count(*) FROM t GROUP BY v "
+             "HAVING v < 3;",
+             "row_number", "13|1\n12|2\n11|1\n1|1|2\n2|2|1", "");
+}
+
+TEST(run_indexed_join) {
+  // NULL joins nothing, an INT and a REAL that are equal do join, and the
+  // rows come in the order a loop in a loop would give.
+  CHECK_RUNS("CREATE TABLE a (i INT, s TEXT); CREATE TABLE b (r REAL, s TEXT);"
+             "INSERT INTO a VALUES (1, 'x'), (NULL, 'x'), (2, 'y'), (1, NULL);"
+             "INSERT INTO b VALUES (2.0, 'y'), (1.0, 'x'), (NULL, 'x'), "
+             "(1.0, 'z');"
+             "SELECT a.i, b.s FROM a JOIN b ON a.i = b.r;"
+             "SELECT a.i, b.r FROM a JOIN b ON b.s = a.s AND a.i + 0 = b.r;"
+             "UPDATE a SET s = b.s FROM b WHERE b.r = a.i; SELECT s FROM a;"
+             "INSERT INTO a SELECT y.i, 'n' FROM a x JOIN a y ON y.i = x.i "
+             "WHERE x.s = 'y'; SELECT count(*) FROM a;",
+             "indexed_join",
+             "1|x\n1|z\n2|y\n1|x\n1|z\n1|1\n2|2\nx\nx\ny\nx\n5", "");
 }
 
 TEST(run_update_from) {

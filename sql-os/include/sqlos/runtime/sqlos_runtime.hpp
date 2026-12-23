@@ -1470,6 +1470,107 @@ inline Value agg_avg_result(const Agg& a) {
   return Value::r(as_f64(a.acc) / (f64)a.n);
 }
 
+// --- hashing ----------------------------------------------------------------
+
+// Values that v_eq calls equal hash alike, so numbers do by their f64.
+inline u64 hash_value(Value v) {
+  u64 h = 14695981039346656037ull;
+  if (v.kind == Kind::Text) {
+    for (u32 k = 0; k < v.as_text.len; ++k) {
+      h = (h ^ (u8)v.as_text.p[k]) * 1099511628211ull;
+    }
+    return h;
+  }
+  if (v.is_null()) return 1;
+  if (v.kind == Kind::Bool) return v.as_bool ? 3 : 2;
+  f64 x = as_f64(v);
+  if (x == 0) x = 0;  // -0.0
+  union { f64 f; u64 u; } bits;
+  bits.f = x;
+  h = bits.u * 0x9e3779b97f4a7c15ull;
+  return h ^ (h >> 32);
+}
+inline u64 hash_values(const Value* v, u32 n) {
+  u64 h = 0;
+  for (u32 k = 0; k < n; ++k) h = h * 31 + hash_value(v[k]);
+  return h ^ (h >> 29);
+}
+
+constexpr u32 kNoRow = 0xffffffffu;
+
+// The rows of one table by some of its columns, for a join on them. A row
+// with a NULL there matches nothing and is left out. What it finds are
+// candidates, in the table's order: the condition is still tested.
+struct JoinIndex {
+  u32 heads[SQLOS_TABLE_CAP * 2];
+  u32 next[SQLOS_TABLE_CAP];
+  u32 mask;
+
+  void build(const Value* const* cols, u32 width, u32 count) {
+    u32 size = 4;
+    while (size < count * 2 && size < SQLOS_TABLE_CAP) size *= 2;
+    mask = size - 1;
+    for (u32 k = 0; k < size; ++k) heads[k] = kNoRow;
+    for (u32 row = count; row-- > 0;) {
+      Value key[8];
+      bool null = false;
+      for (u32 k = 0; k < width; ++k) {
+        key[k] = cols[k][row];
+        null = null || key[k].is_null();
+      }
+      if (null) continue;
+      const u32 at = (u32)hash_values(key, width) & mask;
+      next[row] = heads[at];
+      heads[at] = row;
+    }
+  }
+  u32 first(const Value* key, u32 width) const {
+    for (u32 k = 0; k < width; ++k) {
+      if (key[k].is_null()) return kNoRow;
+    }
+    return heads[(u32)hash_values(key, width) & mask];
+  }
+};
+
+// GROUP BY: NULL is a group like any other, and kinds don't mix.
+inline bool same_group(Value a, Value b) {
+  if (a.is_null() || b.is_null()) return a.is_null() && b.is_null();
+  if (is_num(a) != is_num(b)) return false;
+  if (!is_num(a) && a.kind != b.kind) return false;
+  return v_is_true(v_eq(a, b));
+}
+struct GroupIndex {
+  u32 heads[1024];
+  u32 next[SQLOS_TABLE_CAP];
+  u32 count;
+
+  void clear() {
+    count = 0;
+    for (u32 k = 0; k < 1024; ++k) heads[k] = kNoRow;
+  }
+  // The group of a key, whose columns are kept in `store`. *fresh: it is new.
+  u32 find(const Value* key, u32 width, Value (*store)[SQLOS_TABLE_CAP],
+           bool* fresh) {
+    const u32 at = (u32)hash_values(key, width) & 1023;
+    for (u32 g = heads[at]; g != kNoRow; g = next[g]) {
+      bool same = true;
+      for (u32 k = 0; k < width && same; ++k) {
+        same = same_group(store[k][g], key[k]);
+      }
+      if (same) {
+        *fresh = false;
+        return g;
+      }
+    }
+    if (count >= SQLOS_TABLE_CAP) trap();
+    for (u32 k = 0; k < width; ++k) store[k][count] = key[k];
+    next[count] = heads[at];
+    heads[at] = count;
+    *fresh = true;
+    return count++;
+  }
+};
+
 inline Value v_coalesce2(Value a, Value b) { return a.is_null() ? b : a; }
 
 inline Value fn_nullif(Value a, Value b) {

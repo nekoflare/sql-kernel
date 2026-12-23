@@ -101,7 +101,7 @@ const FnSpec* find_builtin(const std::string& lower_name) {
       {"ltrim", 1, 1},   {"rtrim", 1, 1},   {"replace", 3, 3},
       {"round", 1, 2},   {"floor", 1, 1},   {"ceil", 1, 1},
       {"ceiling", 1, 1}, {"coalesce", 2, -1}, {"nullif", 2, 2},
-      {"hex", 1, 1},
+      {"hex", 1, 1},     {"row_number", 0, 0},
   };
   for (const FnSpec& spec : kBuiltins) {
     if (lower_name == spec.name) return &spec;
@@ -841,6 +841,7 @@ Type Validator::check_function(const sql::Expr& e, const Scope& scope) {
     if (arg) ts.push_back(expr(*arg, scope));
   }
   if (e.over) check_window(*e.over, scope);
+  if (fn == "row_number" && !e.over) error("function 'row_number' needs OVER");
   if (spec == nullptr || e.parts.empty()) return Type::Unknown;
 
   const Type first = ts.empty() ? Type::Unknown : ts[0];
@@ -859,7 +860,7 @@ Type Validator::check_function(const sql::Expr& e, const Scope& scope) {
           type_name(first));
   }
 
-  if (fn == "count") return Type::Int;
+  if (fn == "count" || fn == "row_number") return Type::Int;
   if (fn == "length") return Type::Int;
   if (fn == "sum") {
     if (first == Type::Int) return Type::Int;
