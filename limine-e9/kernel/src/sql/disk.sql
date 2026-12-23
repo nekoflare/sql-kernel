@@ -170,6 +170,26 @@ WHEN (SELECT mode FROM sh) = 'settle' BEGIN
   UPDATE input SET dirty = 1;
 END;
 
+-- Then, too: a program that said SLEEP does, and who can go on is woken.
+CREATE TRIGGER wake AFTER INSERT ON interrupt
+WHEN (SELECT mode FROM sh) = 'idle' BEGIN
+  UPDATE process SET state = 'SLEEP',
+      wake = (SELECT tick FROM clock) + (SELECT nap FROM sh)
+    WHERE pid = (SELECT pid FROM sh) AND (SELECT nap FROM sh) > 0
+      AND state = 'READY';
+  UPDATE sh SET nap = NULL, pid = NULL;
+  UPDATE run SET alive = 0;
+  UPDATE run SET alive = 1 FROM process p WHERE p.pid = run.pid;
+  DELETE FROM run WHERE alive = 0;
+  UPDATE process SET state = 'READY'
+    WHERE state = 'WAITING' AND name = 'SHELL'
+      AND (SELECT count(*) FROM said) = 1;
+  UPDATE process SET state = 'READY' FROM run r
+    WHERE process.state = 'WAITING' AND r.pid = process.pid
+      AND r.turn = (SELECT min(turn) FROM run)
+      AND (SELECT count(*) FROM said) = 0;
+END;
+
 -- One record a step: first that there is a database, then what was said.
 CREATE TRIGGER write AFTER INSERT ON interrupt
 WHEN (SELECT mode FROM step) = 'write' BEGIN

@@ -165,7 +165,8 @@ override CPPFLAGS_CXX := \
     $(CPPFLAGS_C) \
     -isystem freestanding-cxx-hdrs/$(ARCH)/include \
     -I ../../sql-os/include \
-    -DSQLOS_ARENA_BYTES=0x100000
+    -DSQLOS_TABLE_CAP=4096 \
+    -DSQLOS_ARENA_BYTES=0x200000
 
 ifeq ($(ARCH),x86_64)
     # Internal nasm flags that should not be changed by the user.

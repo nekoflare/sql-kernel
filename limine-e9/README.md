@@ -74,7 +74,9 @@ starting is saying them all again. `CREATE DATABASE` only takes a disk whose
 first 256 sectors are blank, and nothing else ever writes to one that has no
 database. The disk is the first of the first ATA controller, by its legacy
 ports, hence the old machine (`-M pc`) that `run-distro` asks QEMU for; AHCI
-and NVMe it doesn't know. The log is only shortened by dropping the last table.
+and NVMe it doesn't know. The log is only shortened by dropping the last table and program, so
+one that changes something ten times a second fills those 16 MB in an hour;
+what comes after that is in memory only, and the shell says so.
 
 The shell (`kernel/src/sql/shell.sql`) is SQL as well, all of it: a recursive
 CTE makes tokens of the line, the grammar is a table, and an expression is
@@ -83,9 +85,28 @@ loops, so the shell is a process whose program is only "do the next step". That
 makes it preemptible, and makes `DELETE FROM process` delete the shell too; you
 are given another.
 
-It has no joins, subqueries, `GROUP BY` or `IN`, numbers are integers, and a
-statement is at most 200 characters and about 1000 values big. More than that
-is an error message: nothing typed should be able to stop the kernel.
+Programs can be written in SQL, and are processes like any other:
+
+```text
+sql> CREATE TABLE beats (n)
+sql> INSERT INTO beats VALUES (0)
+sql> CREATE PROGRAM beat AS UPDATE beats SET n = n + 1; SLEEP 1000; REPEAT
+sql> INSERT INTO process (name) VALUES ('beat')
+sql> SELECT n, state FROM beats, process WHERE name = 'BEAT'
+```
+
+`SLEEP` is in milliseconds, `REPEAT n` runs the program n times altogether, and
+a mistake ends it. `SELECT * FROM script` lists them, `DROP PROGRAM` removes
+one, and `CREATE DATABASE` keeps them too (programs, not processes: none is
+running after a start). There is one evaluator, which the shell and the
+programs take turns at, a statement each; so a statement is atomic, and what
+you type goes first.
+
+It has joins (`JOIN`, `LEFT JOIN`, `,`), `GROUP BY`, `HAVING` and `IN (a, b)`,
+but no subqueries, `UNION` or `DISTINCT`. Numbers are integers, a statement is
+at most 200 characters, all tables together have 4000 values at most, and so
+does what a query has in hand at a time. More than that is an error message:
+nothing typed should be able to stop the kernel.
 
 ## The other kernel: processes
 

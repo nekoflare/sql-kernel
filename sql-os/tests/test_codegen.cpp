@@ -1089,7 +1089,8 @@ TEST(run_shell) {
   CHECK(write_file(base + ".gen.cpp", o.code));
   const std::string log = compile_log(
       "run_shell", "g++ -std=c++17 -O1 -DSQLOS_HOSTED "
-                   "-DSQLOS_PHYS_BYTES=0x1000000 -DSQLOS_ARENA_BYTES=0x100000 "
+                   "-DSQLOS_PHYS_BYTES=0x1000000 -DSQLOS_TABLE_CAP=4096 "
+                   "-DSQLOS_ARENA_BYTES=0x200000 "
                    "-Wall -Wextra -Werror -I " + shell_quote(include_dir()) +
                    " " + shell_quote(base + ".gen.cpp") + " " +
                    shell_quote(std::string(SQLOS_TEST_ROOT) +
@@ -1162,6 +1163,79 @@ TEST(run_shell) {
       "IDLE\n"
       "SHELL\n"
       "2 rows\n"));
+
+  // Joins, groups, IN, and programs, which take turns with what is typed. The
+  // echo of what was typed is left out here.
+  const auto says = [&](const std::string& input) {
+    CHECK(write_file(base + ".in", input));
+    (void)run_cmd(shell_quote(base + ".prog") + " < " +
+                      shell_quote(base + ".in") + " > " +
+                      shell_quote(base + ".out"), base + ".run.log");
+    std::string out;
+    bool echo = false;
+    std::istringstream lines(read_file(base + ".out"));
+    for (std::string line; std::getline(lines, line);) {
+      if (line.rfind("sql> ", 0) == 0) {
+        echo = true;
+      } else if (echo) {
+        out += line + "\n";
+      }
+    }
+    return out;
+  };
+  const std::string pets =
+      "create table cat (id, name, owner)\n"
+      "create table person (id, name, town)\n"
+      "insert into person values (1, 'Ada', 'Bonn'), (2, 'Bo', 'Oslo'), (3, 'Cy', 'Bonn')\n"
+      "insert into cat values (1, 'Miso', 1), (2, 'Tofu', 1), (3, 'Nori', 2), (4, 'Stray', null)\n";
+  const std::string made =
+      "cat is a table\nperson is a table\n3 rows in\n4 rows in\n";
+  CHECK_EQ(says(pets +
+      "select c.name, p.name as who from cat c join person p on c.owner = p.id order by who, 1\n"
+      "select p.name, count(c.id) from person p left join cat c on owner = p.id group by 1 order by 2 desc\n"
+      "select town, count(*) from person group by town having count(*) > 1\n"
+      "select 1 in (2, null), 1 in (1, null), 1 not in (2, 3)\n"
+      "select name from cat where id not in (1, 3) and name not like 'S%'\n"
+      "select name from cat, person\n"
+      "select name, town from person group by town\n"), made +
+      "c.name  who\n------  ---\nMiso    Ada\nTofu    Ada\nNori    Bo\n3 rows\n"
+      "p.name  count(c.id)\n------  -----------\nAda               2\n"
+      "Bo                1\nCy                0\n3 rows\n"
+      "town  count(*)\n----  --------\nBonn         2\n1 row\n"
+      "1 in (2, null)  1 in (1, null)  1 not in (2, 3)\n"
+      "--------------  --------------  ---------------\n"
+      "null                         1                1\n1 row\n"
+      "name\n----\nTofu\n1 row\n"
+      "name is in more than one table: say whose\n"
+      "name has to be in GROUP BY, or in a count, sum, min or max\n");
+  CHECK_EQ(says("create table t (n)\ninsert into t values (1)\n"
+      "create program five as update t set n = n + 1; update t set n = n * 2; repeat 5\n"
+      "insert into process (name) values ('five')\n"
+      "select n from t\n"
+      "create program oops as select n % 7 as day from t; drop table nope; drop table t\n"
+      "insert into process (name) values ('oops')\n"
+      "create program beat as update t set n = 0; sleep 50; repeat\n"
+      "insert into process (name) values ('beat')\n"
+      "select n, p.name from t, process p where p.name = 'BEAT'\n"
+      "drop program beat\n"
+      "select count(*) from process where name = 'BEAT'\n"
+      "drop program hare\n"
+      "repeat\n"),
+      "t is a table\n1 row in\n"
+      "five is a program: INSERT INTO process (name) VALUES ('five') runs it\n"
+      "1 to be started\n"
+      "n\n--\n94\n1 row\n"
+      "oops is a program: INSERT INTO process (name) VALUES ('oops') runs it\n"
+      "1 to be started\n"
+      "oops (3) says\nday\n---\n  3\n1 row\n"
+      "oops (3) failed: no table called nope\n"
+      "beat is a program: INSERT INTO process (name) VALUES ('beat') runs it\n"
+      "1 to be started\n"
+      "n  p.name\n-  ------\n0  BEAT\n1 row\n"
+      "beat is no more\n"
+      "count(*)\n--------\n       0\n1 row\n"
+      "hare is the kernel's, and doesn't let you do that\n"
+      "only a program can repeat\n");
 
   // With a disk: what is on it after CREATE DATABASE is there at the next
   // start, and one that has something on it is left as it is.

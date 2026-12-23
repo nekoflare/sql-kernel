@@ -7,7 +7,8 @@
 // SQLOS_DISK names a file that is the disk of the first ATA controller; the
 // next run finds what this one left on it. SQLOS_DISK_WRITES=N has it fail
 // every write after the first N.
-// Build with -DSQLOS_HOSTED -DSQLOS_PHYS_BYTES=0x1000000.
+// Build with -DSQLOS_HOSTED -DSQLOS_PHYS_BYTES=0x1000000, and the limits that
+// limine-e9/kernel/GNUmakefile gives the kernel.
 
 #include <cstdio>
 #include <cstdlib>
@@ -56,31 +57,36 @@ void interrupt(int vector) {
 }
 
 // The CPU goes on with whatever the cpu row says, which is a process if it
-// has page tables of its own. SHELL is told by its code: mov $6, %eax.
-bool in_shell() {
+// has page tables of its own. Who asks for steps is told by its code, which is
+// mov $6, %eax; int $0x80; and in a program written in SQL a nop after it.
+enum class Who { Other, Shell, Program };
+Who running() {
   const long long root = sqlos::g_cpu.c20[0].as_int;
-  if (root == kRoot) return false;
+  if (root == kRoot) return Who::Other;
   const long long kernel_root = sqlos::g_hosted_cr3;
   sqlos::g_hosted_cr3 = root;
-  const bool shell = sqlos::virt_load(kProgram) == 0xb8 &&
+  const bool steps = sqlos::virt_load(kProgram) == 0xb8 &&
                      sqlos::virt_load(kProgram + 1) == 6;
+  const bool nop = sqlos::virt_load(kProgram + 7) == 0x90;
   sqlos::g_hosted_cr3 = kernel_root;
-  return shell;
+  return !steps ? Who::Other : nop ? Who::Program : Who::Shell;
 }
 
-// Lets the machine run until the shell waits for a key again. Everything but
-// the shell uses its time up.
+// Lets the machine run until the shell has waited for a key for a while: 60
+// ticks. Programs in SQL get 20 steps a tick; everything else uses its time up.
 bool settle() {
   int quiet = 0;
+  int steps = 0;
   for (int i = 0; i < 100000; ++i) {
-    if (in_shell()) {
-      sqlos::g_cpu.c0[0] = Value::i(6);
-      interrupt(128);
-      quiet = 0;
-    } else {
+    const Who who = running();
+    if (who == Who::Other || (who == Who::Program && ++steps % 20 == 0)) {
       interrupt(32);
       if (++quiet > 60) return true;
+      continue;
     }
+    sqlos::g_cpu.c0[0] = Value::i(6);
+    interrupt(128);
+    if (who == Who::Shell) quiet = 0;
   }
   return false;
 }

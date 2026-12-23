@@ -24,7 +24,8 @@ CREATE TABLE clock (tick INT, next_pid INT, next_request INT);
 CREATE TABLE request (id INT, program TEXT, parent INT);
 CREATE TABLE starting (pid INT, slot INT, program TEXT, parent INT);
 
-CREATE TABLE program (name TEXT, weight INT, scancode INT);
+-- `image` is whose code it runs.
+CREATE TABLE program (name TEXT, weight INT, scancode INT, image TEXT);
 CREATE TABLE code (program TEXT, i INT, word INT);
 CREATE TABLE frame (address INT, pid INT, part TEXT);      -- pid NULL: free
 CREATE TABLE link (parent TEXT, slot INT, child TEXT, flags INT);
@@ -49,10 +50,11 @@ INSERT INTO half VALUES (0), (1);
 INSERT INTO clock VALUES (0, 1, 6);
 INSERT INTO slot SELECT i, NULL FROM n WHERE i BETWEEN 1 AND 32;
 
-INSERT INTO program VALUES
+INSERT INTO program (name, weight, scancode) VALUES
   ('HARE', 4, 35), ('TORTOISE', 1, 20), ('CLOCK', 2, 46),
   ('WORKER', 2, 17), ('CRASHER', 2, 45), ('VANDAL', 2, 47),
   ('FAMILY', 2, 33), ('BOMB', 1, 48);
+UPDATE program SET image = name;
 
 -- Memory: 256 frames from the first usable region above 1 MiB they fit in.
 INSERT INTO frame
@@ -108,7 +110,8 @@ INSERT INTO code (program, i, word) VALUES
   ('FAMILY', 6, 124094186354899829), ('FAMILY', 7, 765813288075264),
   ('FAMILY', 8, -3689348816016965632), ('BOMB', 0, -1476955277893827144),
   ('BOMB', 1, -3689348814741910281), ('SHELL', 0, -1476955277893826888),
-  ('SHELL', 1, -3689348814741910281);
+  ('SHELL', 1, -3689348814741910281), ('RUNNER', 0, -8034196335345269064),
+  ('RUNNER', 1, -3689348814741899541);
 -- </code>
 
 -- -------------------------------------------------------------- hardware ---

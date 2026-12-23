@@ -91,7 +91,7 @@ The test binary can also be run directly:
 
 ```sh
 ./build/sqlos_tests
-# OK: 150 tests, 367 checks
+# OK: 153 tests, 378 checks
 ```
 
 ## CLI
@@ -120,7 +120,7 @@ echo "SELECT * FROM nope;" | ./build/sqlos --check
 # exit 0 → out.cpp is complete and self-contained
 
 ./build/sqlos --emit out.cpp bad.sql
-# error: line 3:1: not yet compiled: GROUP BY
+# error: line 3:1: not yet compiled: DISTINCT
 # 1 error(s)                       (exit 1; out.cpp is NOT created/updated)
 ```
 
@@ -192,6 +192,13 @@ error, through the project's defined-failure channel).
   outermost loop that has all it needs. One hardware table may take part: it
   is always the innermost loop, so its address can come from the other rows
   (`FROM n JOIN phys ON phys.address = 4096 + n.i * 8`).
+* **`GROUP BY`** takes columns, expressions, output names and positions;
+  groups come in the order of their first rows. `HAVING` and `ORDER BY` may
+  use aggregates and what is grouped by. `row_number() OVER ()` numbers the
+  rows of a select list; it is the only window function.
+* **Joins** are loops in loops, but an inner loop whose table has to equal
+  something of the outer ones walks only the rows that do, by a hash index
+  built when it is first needed. `UPDATE ... FROM` has the same.
 * **`ORDER BY`** collects rows in a buffer of `SQLOS_TABLE_CAP` and sorts them
   stably; more rows than that trap. NULLs sort as in PostgreSQL (last, or
   first with `DESC`).
@@ -209,8 +216,8 @@ not yet compiled: LEFT JOIN
 not yet compiled: JOIN ... USING
 not yet compiled: JOIN of two hardware tables
 not yet compiled: column 'id' next to an aggregate function (GROUP BY)
-not yet compiled: GROUP BY
-not yet compiled: HAVING
+not yet compiled: HAVING over the output column 'a'
+not yet compiled: row_number() outside a select list
 not yet compiled: DISTINCT
 not yet compiled: LIMIT on a recursive CTE
 not yet compiled: trigger on table 'users' (only on 'interrupt')
@@ -541,12 +548,12 @@ sql-os/
 
 ## Status
 
-Validator and codegen v1 are complete and tested (150 tests, 367 checks),
+Validator and codegen v1 are complete and tested (153 tests, 378 checks),
 and the whole pipeline boots: `../limine-e9/` compiles an SQL program into
 a Limine kernel that writes port 0xE9 on real (emulated) hardware — boot
 tables, the pure-SQL page allocator, and virtual memory (SQL writes the
 page tables, the CPU walks them) and preemptive processes included. Next
-steps on the compiler side: `GROUP BY`, outer joins, correlated
+steps on the compiler side: outer joins, correlated
 subqueries (`EXISTS` / `IN (SELECT ...)` still refuse), and `RETURNING` —
 each one moves from `not yet compiled:` to codegen coverage behind this
 same test contract.

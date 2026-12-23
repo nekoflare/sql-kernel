@@ -73,7 +73,8 @@ WHEN (SELECT count(*) FROM request) > 0
     SELECT f.address + c.i * 8, c.word
     FROM starting s
     JOIN frame f ON f.pid = s.pid AND f.part = 'code'
-    JOIN code c ON c.program = s.program
+    JOIN program p ON p.name = s.program
+    JOIN code c ON c.program = p.image
     WHERE s.parent IS NULL;
   INSERT INTO phys (address, value)
     SELECT child.address + n.i * 8, phys.value

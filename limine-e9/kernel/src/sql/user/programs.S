@@ -105,3 +105,10 @@
 .section SHELL, "ax"
 1:  syscall_ SYS_STEP
     jmp 1b
+
+# What a program written in SQL runs on. (It has a nop so that
+# tests/shell_driver.cpp can tell it from the shell.)
+.section RUNNER, "ax"
+1:  syscall_ SYS_STEP
+    nop
+    jmp 1b
