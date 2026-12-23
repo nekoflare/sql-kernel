@@ -91,14 +91,16 @@ The test binary can also be run directly:
 
 ```sh
 ./build/sqlos_tests
-# OK: 146 tests, 333 checks
+# OK: 149 tests, 353 checks
 ```
 
 ## CLI
 
 ```sh
-sqlos [--check] [--emit OUT.cpp] [FILE]
+sqlos [--check] [--emit OUT.cpp] [FILE...]
 ```
+
+Several files are one program, in that order; errors then say which file.
 
 `--check` (the default without `--emit`) validates and reports:
 
@@ -387,7 +389,12 @@ UPDATE cpu SET rax = p.rax, ... FROM process p
   WHERE p.pid = (SELECT pid FROM current);
 ```
 
-`../limine-e9/kernel/src/sql/processes.sql` is a kernel made that way.
+`../limine-e9/kernel/src/sql/` has two kernels made that way (`kernel.sql` and
+`switch.sql` are what they share): a process list and an interactive shell.
+
+Text that triggers store and later overwrite is collected: once the arena is
+half full, what the tables still hold is copied to a second one between two
+interrupts. Tables are all the roots there are.
 
 ## The runtime
 
@@ -501,7 +508,9 @@ See `../limine-e9/README.md` for details.
 
    Joins, ordering, aggregates, `UPDATE ... FROM` and triggers run here too:
    `SQLOS_INTERRUPTS=vector[:error[:address]],...` has the driver deliver
-   interrupts once the program is done.
+   interrupts once the program is done. `tests/shell_driver.cpp` goes further
+   and runs the whole shell kernel as a program: it pretends the CPU, the
+   keyboard and the framebuffer, and types stdin at it.
 
 `tests/test_validate.cpp` covers the validator (catalog, contracts, types,
 recursive-CTE structure, issue positions).
@@ -522,16 +531,17 @@ sql-os/
 │   ├── positions.cpp
 │   ├── validate.cpp         # the validator
 │   ├── codegen.cpp          # the code generator
-│   └── main.cpp             # CLI: sqlos [--check] [--emit OUT.cpp] [FILE]
+│   └── main.cpp             # CLI: sqlos [--check] [--emit OUT.cpp] [FILE...]
 └── tests/
     ├── test_validate.cpp
     ├── test_codegen.cpp
-    └── codegen_driver.cpp   # hosted driver linked into execution tests
+    ├── codegen_driver.cpp   # hosted driver linked into execution tests
+    └── shell_driver.cpp     # runs the shell kernel on this machine
 ```
 
 ## Status
 
-Validator and codegen v1 are complete and tested (146 tests, 333 checks),
+Validator and codegen v1 are complete and tested (149 tests, 353 checks),
 and the whole pipeline boots: `../limine-e9/` compiles an SQL program into
 a Limine kernel that writes port 0xE9 on real (emulated) hardware — boot
 tables, the pure-SQL page allocator, and virtual memory (SQL writes the
