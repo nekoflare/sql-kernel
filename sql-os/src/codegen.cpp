@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <iomanip>
 #include <map>
 #include <memory>
@@ -326,6 +327,12 @@ struct SelectParts {
   std::string skip;
 };
 
+// What takes a query's rows: a sink, or code that uses the cells in place.
+struct Consumer {
+  std::string sink;
+  std::function<std::string(const std::vector<std::string>&)> direct;
+};
+
 class Generator {
  public:
   explicit Generator(const std::vector<SourcePos>& positions)
@@ -377,7 +384,7 @@ class Generator {
   std::string do_create_trigger(const sql::CreateTriggerStatement& s);
 
   std::string gen_select_stmt(const sql::SelectStatement& s);
-  std::string gen_with(const sql::SelectStatement& s, const std::string& sink,
+  std::string gen_with(const sql::SelectStatement& s, const Consumer& to,
                        std::vector<std::string>* out_names = nullptr);
   std::string gen_select_core(const sql::SelectStatement& s, const Scope& outer,
                               const std::string& sink,
@@ -389,7 +396,7 @@ class Generator {
   std::string end_result_set();
   SelectParts plan_select(const sql::SelectStatement& s, const Scope& outer,
                           const Binding* preset);
-  static std::string render(const SelectParts& p, const std::string& sink);
+  static std::string render(const SelectParts& p, const Consumer& to);
   void plan_tail(const sql::SelectStatement& s, const Scope& sc,
                  SelectParts* p);
 
@@ -479,6 +486,7 @@ class Generator {
     std::vector<std::string> steps;  // one function body each
   };
   std::vector<Trigger> triggers_;
+  std::string recursive_name_;  // the CTE whose recursive term is planned
   bool in_trigger_ = false;
 };
 
@@ -893,7 +901,7 @@ std::string Generator::gen_select_stmt(const sql::SelectStatement& s) {
   std::vector<std::string> names;
   std::string body;
   if (!s.with.empty()) {
-    body = gen_with(s, "sink", &names);
+    body = gen_with(s, Consumer{"sink", nullptr}, &names);
   } else {
     body = gen_select_core(s, Scope{}, "sink", nullptr, &names);
   }
@@ -934,10 +942,10 @@ std::string Generator::gen_select_core(const sql::SelectStatement& s,
                                        std::vector<std::string>* out_names) {
   SelectParts p = plan_select(s, outer, preset);
   if (out_names != nullptr) *out_names = p.names;
-  return render(p, sink);
+  return render(p, Consumer{sink, nullptr});
 }
 
-std::string Generator::render(const SelectParts& p, const std::string& sink) {
+std::string Generator::render(const SelectParts& p, const Consumer& to) {
   // Hands one finished row to the sink, if LIMIT and OFFSET let it through.
   const auto emit = [&](const std::vector<std::string>& row) {
     std::string code;
@@ -947,12 +955,21 @@ std::string Generator::render(const SelectParts& p, const std::string& sink) {
     }
     code += "{\n";
     if (!p.left.empty()) code += "  --" + p.left + ";\n";
-    code += "  sqlos::Row row_;\n";
-    code += "  row_.count = " + std::to_string(row.size()) + ";\n";
-    for (std::size_t k = 0; k < row.size(); ++k) {
-      code += "  row_.cells[" + std::to_string(k) + "] = " + row[k] + ";\n";
+    if (to.direct) {
+      std::vector<std::string> cells;
+      for (std::size_t k = 0; k < row.size(); ++k) {
+        cells.push_back("cell" + std::to_string(k) + "_");
+        code += "  const sqlos::Value " + cells.back() + " = " + row[k] + ";\n";
+      }
+      code += indent(to.direct(cells), "  ");
+    } else {
+      code += "  sqlos::Row row_;\n";
+      code += "  row_.count = " + std::to_string(row.size()) + ";\n";
+      for (std::size_t k = 0; k < row.size(); ++k) {
+        code += "  row_.cells[" + std::to_string(k) + "] = " + row[k] + ";\n";
+      }
+      code += "  " + to.sink + ".fn(" + to.sink + ".ctx, &row_);\n";
     }
-    code += "  " + sink + ".fn(" + sink + ".ctx, &row_);\n";
     code += "}\n";
     return code;
   };
@@ -1187,12 +1204,7 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
                         ""});
   };
 
-  if (preset != nullptr) {
-    // Recursive term: rows come from the enclosing worklist loop.
-    if (s.from.size() != 1) internal("recursive term without a FROM clause");
-    sc.bindings.push_back(*preset);
-    level_of.push_back(-1);
-  } else {
+  {
     std::vector<const sql::TableRef*> tables;
     std::string unsupported;
     for (const sql::TableRef& r : s.from) {
@@ -1202,6 +1214,13 @@ SelectParts Generator::plan_select(const sql::SelectStatement& s,
 
     for (const sql::TableRef* table : tables) {
       const sql::TableRef& r = *table;
+      if (preset != nullptr && r.kind == sql::TableRef::Kind::Table &&
+          lower(r.name) == recursive_name_) {
+        // The CTE itself: its row is the enclosing worklist loop's.
+        sc.bindings.push_back(*preset);
+        level_of.push_back(-1);
+        continue;
+      }
       if (r.kind == sql::TableRef::Kind::Subquery) refuse("subquery in FROM");
       if (r.kind == sql::TableRef::Kind::TableFunction) {
         refuse("table function in FROM");
@@ -1539,7 +1558,7 @@ void Generator::plan_tail(const sql::SelectStatement& s, const Scope& sc,
 }
 
 std::string Generator::gen_with(const sql::SelectStatement& s,
-                                const std::string& sink,
+                                const Consumer& to,
                                 std::vector<std::string>* out_names) {
   if (s.with.size() > 1) refuse("multiple CTEs");
   const sql::CommonTableExpr& cte = s.with[0];
@@ -1604,20 +1623,29 @@ std::string Generator::gen_with(const sql::SelectStatement& s,
   code += "  };\n";
   code += "  " + app + ".hdr = nullptr;\n";
   code += "  " + app + ".ctx = nullptr;\n";
-  code += render(ap, app);
+  code += render(ap, Consumer{app, nullptr});
   // The block stays open: the recursive term below shares the same sink.
 
   if (term != nullptr) {
-    if (term->from.size() != 1) {
+    std::vector<const sql::TableRef*> tables;
+    std::vector<const sql::Expr*> conditions;
+    std::string unsupported;
+    for (const sql::TableRef& r : term->from) {
+      flatten_from(r, &tables, &conditions, &unsupported);
+    }
+    const sql::TableRef* self = nullptr;
+    for (const sql::TableRef* r : tables) {
+      if (r->kind == sql::TableRef::Kind::Table &&
+          lower(r->name) == lower(cte.name)) {
+        if (self != nullptr) refuse("recursive term scanning its CTE twice");
+        self = r;
+      }
+    }
+    if (self == nullptr) {
       refuse("recursive term must scan CTE " + q(cte.name));
     }
-    const sql::TableRef& tref = term->from[0];
-    if (tref.kind != sql::TableRef::Kind::Table) {
-      refuse("JOIN or subquery in recursive term");
-    }
-    if (lower(tref.name) != lower(cte.name)) {
-      refuse("recursive term must scan CTE " + q(cte.name));
-    }
+    const sql::TableRef& tref = *self;
+    const Scoped<std::string> recursive(&recursive_name_, lower(cte.name));
 
     const std::string head = "head" + std::to_string(next_id()) + "_";
     const std::string cur = "cur" + std::to_string(next_id()) + "_";
@@ -1636,7 +1664,8 @@ std::string Generator::gen_with(const sql::SelectStatement& s,
     code += "  while (" + head + " < " + var + ".count) {\n";
     code += "    sqlos::u32 " + cur + " = " + head + ";\n";
     code += "    ++" + head + ";\n";
-    code += render(plan_select(*term, Scope{}, &preset), app);
+    code += render(plan_select(*term, Scope{}, &preset),
+                   Consumer{app, nullptr});
     code += "  }\n";
     code += "}\n";
   }
@@ -1653,7 +1682,7 @@ std::string Generator::gen_with(const sql::SelectStatement& s,
   outer_s.with.clear();
   const SelectParts outer_parts = plan_select(outer_s, out, nullptr);
   if (out_names != nullptr) *out_names = outer_parts.names;
-  code += render(outer_parts, sink);
+  code += render(outer_parts, to);
   return code;
 }
 
@@ -1855,32 +1884,25 @@ std::string Generator::gen_insert(const sql::InsertStatement& s) {
     return store_row_code(storage, eff, rest, cells);
   };
 
-  std::string body;
-  if (s.select != nullptr) {
-    const std::string app = "app" + std::to_string(next_id()) + "_";
-    std::vector<std::string> out_names;
-    const std::string core =
-        query->with.empty()
-            ? gen_select_core(*query, Scope{}, app, nullptr, &out_names)
-            : gen_with(*query, app, &out_names);
-    if (out_names.size() != eff.size()) {
-      internal("INSERT ... SELECT returns " + std::to_string(out_names.size()) +
+  const auto check_width = [&](std::size_t width) {
+    if (width != eff.size()) {
+      internal("INSERT ... SELECT returns " + std::to_string(width) +
                " column(s) but " + std::to_string(eff.size()) + " targeted");
     }
-    std::vector<std::string> cells;
-    for (std::size_t k = 0; k < eff.size(); ++k) {
-      cells.push_back("r_->cells[" + std::to_string(k) + "]");
+  };
+  std::string body;
+  if (s.select != nullptr) {
+    // The rows are stored where the query makes them: no sink in between.
+    const Consumer store{"", emit_one};
+    std::vector<std::string> out_names;
+    if (query->with.empty()) {
+      const SelectParts p = plan_select(*query, Scope{}, nullptr);
+      out_names = p.names;
+      check_width(out_names.size());
+      body += render(p, store);
+    } else {
+      body += gen_with(*query, store, &out_names);
     }
-    body += "{\n";
-    body += "  sqlos::Sink " + app + ";\n";
-    body += "  " + app + ".fn = [](void* c_, const sqlos::Row* r_) {\n";
-    body += "    (void)c_;\n";
-    body += indent(emit_one(cells), "    ");
-    body += "  };\n";
-    body += "  " + app + ".hdr = nullptr;\n";
-    body += "  " + app + ".ctx = nullptr;\n";
-    body += core;
-    body += "}\n";
   } else if (s.default_values) {
     body += emit_one({});
   } else {
@@ -2622,6 +2644,21 @@ std::string Generator::assemble() const {
       out += "}\n\n";
     }
   }
+  // Everything that can hold on to text between interrupts is a table, so the
+  // tables are all the roots there are.
+  out += "[[maybe_unused]] static void collect_text() {\n";
+  out += "  sqlos::gc_begin();\n";
+  for (const auto& entry : storage_) {
+    const TableCG& cg = entry.second;
+    if (cg.view || cg.runtime) continue;
+    out += "  for (sqlos::u32 i = 0; i < " + cg.storage + ".count; ++i) {\n";
+    for (int k = 0; k < cg.field_count; ++k) {
+      out += "    sqlos::gc_move(" + cg.storage + ".c" + std::to_string(k) +
+             "[i]);\n";
+    }
+    out += "  }\n";
+  }
+  out += "}\n\n";
   out += "}  // namespace\n\n";
   out += "extern \"C\" void sqlos_interrupt(sqlos::i64 vector, sqlos::i64 "
          "error, sqlos::i64 address, sqlos::SinkFn emit, sqlos::HeaderFn "
@@ -2642,6 +2679,7 @@ std::string Generator::assemble() const {
     out += "  }\n";
   }
   out += "  sqlos::interrupt_end();\n";
+  out += "  if (sqlos::gc_wanted()) collect_text();\n";
   out += "}\n\n";
   out += "extern \"C\" void sqlos_program(sqlos::SinkFn emit, "
          "sqlos::HeaderFn header, void* user) {\n";

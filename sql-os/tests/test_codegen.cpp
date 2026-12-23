@@ -523,8 +523,8 @@ TEST(refusals_cte_hardware) {
   CHECK_REFUSED(
       std::string(kSchema) +
           "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL "
-          "SELECT o.id FROM c JOIN orders o ON c.n = o.id) SELECT * FROM c;",
-      "not yet compiled: JOIN or subquery in recursive term");
+          "SELECT o.id FROM c, (SELECT id FROM orders) o) SELECT * FROM c;",
+      "not yet compiled: subquery in FROM");
   // A limit on the recursion as a whole must not be dropped.
   CHECK_REFUSED("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL "
                 "SELECT n + 1 FROM c LIMIT 5) SELECT n FROM c;",
@@ -825,6 +825,18 @@ TEST(run_join) {
              "join_phys", "0|12\n1|23\n2|34", "");
 }
 
+TEST(run_recursive_join) {
+  CHECK_RUNS("CREATE TABLE node (id INT, parent INT, name TEXT);"
+             "INSERT INTO node VALUES (1, NULL, 'root'), (2, 1, 'usr'), "
+             "(3, 2, 'bin'), (4, 1, 'etc'), (5, 9, 'lost');"
+             "WITH RECURSIVE walk(id, path) AS ("
+             "  SELECT id, '' FROM node WHERE parent IS NULL UNION ALL "
+             "  SELECT node.id, w.path || '/' || node.name "
+             "  FROM walk w JOIN node ON node.parent = w.id"
+             ") SELECT path FROM walk ORDER BY path;",
+             "recursive_join", "\n/etc\n/usr\n/usr/bin", "");
+}
+
 TEST(run_order_limit) {
   CHECK_RUNS(std::string(kPeople) +
                  "SELECT name, item FROM p JOIN o ON pid = id "
@@ -947,6 +959,20 @@ TEST(run_trigger_arena) {
       "CREATE TRIGGER b AFTER INSERT ON interrupt WHEN NEW.vector = 1 BEGIN "
       "  INSERT INTO t VALUES ('x' || 'y'); SELECT s FROM t; END;",
       "trigger_arena", "2,1,2", "abcd\nabcd\nxy\nabcd\nARENA 6");
+  // What is overwritten is given back in the end: this stores 200 KB in an
+  // arena of 64, and the last of it is intact.
+  std::string many = "1";
+  for (int k = 0; k < 1999; ++k) many += ",1";
+  ::setenv("SQLOS_INTERRUPTS", many.c_str(), 1);
+  CHECK_RUNS(
+      "CREATE TABLE t (n INT, s TEXT, fixed TEXT);"
+      "INSERT INTO t VALUES (0, '', 'a' || 'b');"
+      "CREATE TRIGGER a AFTER INSERT ON interrupt BEGIN "
+      "  UPDATE t SET n = n + 1, s = '" + std::string(95, '.') +
+          "' || CAST(n AS TEXT);"
+      "  SELECT length(s), substr(s, 96), fixed FROM t WHERE n = 2000; END;",
+      "trigger_gc", "99|1999|ab", "");
+  ::unsetenv("SQLOS_INTERRUPTS");
   // A CTE in a trigger starts over every time.
   CHECK_INTERRUPTS(
       "CREATE TRIGGER a AFTER INSERT ON interrupt BEGIN "
@@ -955,12 +981,111 @@ TEST(run_trigger_arena) {
       "trigger_cte", "2,2", "6\n6\nARENA 0");
 }
 
-// The kernel itself: nothing of it may be refused or warned about.
+// The kernels themselves: nothing of them may be refused or warned about.
+std::string kernel_sql(const std::vector<std::string>& files) {
+  std::string sql;
+  for (const std::string& file : files) {
+    const std::string text = read_file(std::string(SQLOS_TEST_ROOT) +
+                                       "/../limine-e9/kernel/src/sql/" + file);
+    CHECK(!text.empty());
+    sql += text;
+  }
+  return sql;
+}
 TEST(compile_processes) {
-  const std::string sql = read_file(std::string(SQLOS_TEST_ROOT) +
-                                    "/../limine-e9/kernel/src/sql/processes.sql");
-  CHECK(!sql.empty());
-  CHECK_COMPILES(sql, "processes");
+  CHECK_COMPILES(
+      kernel_sql({"kernel.sql", "font.sql", "list.sql", "switch.sql"}),
+      "processes");
+}
+TEST(compile_shell) {
+  CHECK_COMPILES(
+      kernel_sql({"kernel.sql", "font.sql", "shell.sql", "switch.sql"}),
+      "shell");
+}
+
+// The shell itself, on a pretended machine (see shell_driver.cpp).
+TEST(run_shell) {
+  ++::testing::check_count();
+  const EmitOutcome o = emit_program(
+      kernel_sql({"kernel.sql", "font.sql", "shell.sql", "switch.sql"}));
+  CHECK(o.generated);
+  const std::string base = temp_dir() + "/run_shell";
+  CHECK(write_file(base + ".gen.cpp", o.code));
+  const std::string log = compile_log(
+      "run_shell", "g++ -std=c++17 -O1 -DSQLOS_HOSTED "
+                   "-DSQLOS_PHYS_BYTES=0x1000000 -DSQLOS_ARENA_BYTES=0x100000 "
+                   "-Wall -Wextra -Werror -I " + shell_quote(include_dir()) +
+                   " " + shell_quote(base + ".gen.cpp") + " " +
+                   shell_quote(std::string(SQLOS_TEST_ROOT) +
+                               "/tests/shell_driver.cpp") +
+                   " -o " + shell_quote(base + ".prog"));
+  CHECK_EQ(log, std::string());
+  CHECK(write_file(base + ".in",
+      "select 1 + 2 * 3, 2 ^ 3, 'it''s' as text, 7 % 0;\n"
+      "create table cat (name text, age int)\n"
+      "insert into cat values ('Miso', 3), ('Tofu', 11), ('Nori', null)\n"
+      "select * from cat where age is null or name like 'T%' order by age, name\n"
+      "select count(*), sum(age), max(name) from cat\n"
+      "update cat set age = age * 2 where name = 'Miso'\n"
+      "delete from cat where age > 6\n"
+      "select name, age from cat order by name desc limit 1\n"
+      "select nope from cat\n"
+      "selec 1\n"
+      "insert into process (name) values ('hare')\n"
+      "delete from process\n"
+      "select name from process\n"));
+  (void)run_cmd(shell_quote(base + ".prog") + " < " +
+                    shell_quote(base + ".in") + " > " +
+                    shell_quote(base + ".out"), base + ".run.log");
+  CHECK_EQ(read_file(base + ".out"), std::string(
+      "SQL-OS the shell is SQL, and so is the kernel.\n"
+      "help says what there is.\n"
+      "\n"
+      "sql> select 1 + 2 * 3, 2 ^ 3, 'it''s' as text, 7 % 0;\n"
+      "1 + 2 * 3  2 ^ 3  text  7 % 0\n"
+      "---------  -----  ----  -----\n"
+      "        7      8  it's  null\n"
+      "1 row\n"
+      "sql> create table cat (name text, age int)\n"
+      "cat is a table\n"
+      "sql> insert into cat values ('Miso', 3), ('Tofu', 11), ('Nori', null)\n"
+      "3 rows in\n"
+      "sql> select * from cat where age is null or name like 'T%' "
+      "order by age, name\n"
+      "name  age\n"
+      "----  ----\n"
+      "Tofu    11\n"
+      "Nori  null\n"
+      "2 rows\n"
+      "sql> select count(*), sum(age), max(name) from cat\n"
+      "count(*)  sum(age)  max(name)\n"
+      "--------  --------  ---------\n"
+      "       3        14  Tofu\n"
+      "1 row\n"
+      "sql> update cat set age = age * 2 where name = 'Miso'\n"
+      "1 row changed\n"
+      "sql> delete from cat where age > 6\n"
+      "1 row gone\n"
+      "sql> select name, age from cat order by name desc limit 1\n"
+      "name  age\n"
+      "----  ----\n"
+      "Nori  null\n"
+      "1 row\n"
+      "sql> select nope from cat\n"
+      "no column called nope\n"
+      "sql> selec 1\n"
+      "I don't understand \"selec\" there\n"
+      "sql> insert into process (name) values ('hare')\n"
+      "1 to be started\n"
+      "sql> delete from process\n"
+      "2 rows gone\n"
+      "You have deleted the shell. Here is another one.\n"
+      "sql> select name from process\n"
+      "name\n"
+      "-----\n"
+      "IDLE\n"
+      "SHELL\n"
+      "2 rows\n"));
 }
 
 TEST(refusals_wait) {

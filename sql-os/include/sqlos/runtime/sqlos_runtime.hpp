@@ -152,7 +152,10 @@ extern "C" void sqlos_program(SinkFn emit, HeaderFn header, void* user);
 
 // All runtime-produced text (concatenation, lower(), ...) lives here until
 // the next sqlos_program() call. Literals point into .rodata instead.
-inline char g_arena[SQLOS_ARENA_BYTES] = {};
+// There are two halves: the text in use is copied to the other one when this
+// one fills up (see gc_begin).
+inline char g_arena_halves[2][SQLOS_ARENA_BYTES] = {};
+inline char* g_arena = g_arena_halves[0];
 inline u32 g_arena_pos = 0;
 
 inline void arena_reset() { g_arena_pos = 0; }
@@ -280,6 +283,24 @@ inline void interrupt_begin(i64 vector, i64 error, i64 address) {
 inline void interrupt_end() {
   g_interrupt.count = 0;
   if (!g_arena_keep) g_arena_pos = g_arena_mark;
+}
+
+// What triggers have stored and since overwritten or deleted is still in the
+// arena. Once it is half full, and only between interrupts, when no statement
+// has a Value in hand, the generated code moves what the tables still have
+// over to the other half: gc_begin(), then gc_move() on every cell.
+inline bool gc_wanted() { return g_arena_pos > (u32)SQLOS_ARENA_BYTES / 2; }
+inline const char* g_arena_old = nullptr;
+inline void gc_begin() {
+  g_arena_old = g_arena;
+  g_arena = g_arena_halves[g_arena == g_arena_halves[0] ? 1 : 0];
+  g_arena_pos = 0;
+}
+inline void gc_move(Value& v) {
+  if (v.kind == Kind::Text && v.as_text.p >= g_arena_old &&
+      v.as_text.p < g_arena_old + SQLOS_ARENA_BYTES) {
+    v = arena_text(v.as_text.p, v.as_text.len);
+  }
 }
 
 // --- port I/O ---------------------------------------------------------------

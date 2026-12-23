@@ -10,6 +10,7 @@
 // A construct the compiler cannot emit yet is reported the same way with
 // "not yet compiled: ...": the CLI never writes a partial translation unit.
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -24,7 +25,7 @@
 namespace {
 
 void usage(std::ostream& out) {
-  out << "usage: sqlos [--check] [--emit OUT.cpp] [FILE]\n"
+  out << "usage: sqlos [--check] [--emit OUT.cpp] [FILE...]\n"
          "\n"
          "Validates a SQL program for the SQL-OS built-in tables:\n"
          "  io_8/16/32_read (SELECT-only; WHERE port = <expr>, plus an\n"
@@ -36,14 +37,14 @@ void usage(std::ostream& out) {
          "--emit writes the validated program as one C++ translation unit\n"
          "(compiled later with g++ -ffreestanding; no interpreter involved).\n"
          "\n"
-         "Reads stdin when FILE is omitted. Exit status: 0 = valid,\n"
+         "Several FILEs are one program. Reads stdin when there is none. Exit status: 0 = valid,\n"
          "1 = validation/compile errors, 2 = usage/IO errors.\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string path;
+  std::vector<std::string> paths;
   std::string emit_path;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -64,34 +65,44 @@ int main(int argc, char** argv) {
       emit_path = argv[++i];
       continue;
     }
-    if (!path.empty()) {
-      std::cerr << "error: only one input file is supported\n";
-      usage(std::cerr);
-      return 2;
-    }
-    path = arg;
+    paths.push_back(arg);
   }
 
   std::string input;
-  if (path.empty() || path == "-") {
+  std::vector<std::size_t> first_lines;  // of each file within `input`
+  std::size_t lines = 0;
+  if (paths.empty()) paths.push_back("-");
+  for (const std::string& path : paths) {
     std::ostringstream buffer;
-    buffer << std::cin.rdbuf();
-    input = buffer.str();
-  } else {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-      std::cerr << "error: cannot open " << path << "\n";
-      return 2;
+    if (path == "-") {
+      buffer << std::cin.rdbuf();
+    } else {
+      std::ifstream file(path, std::ios::binary);
+      if (!file) {
+        std::cerr << "error: cannot open " << path << "\n";
+        return 2;
+      }
+      buffer << file.rdbuf();
     }
-    std::ostringstream buffer;
-    buffer << file.rdbuf();
-    input = buffer.str();
+    std::string text = buffer.str();
+    if (paths.size() > 1 && !text.empty() && text.back() != '\n') text += '\n';
+    first_lines.push_back(lines);
+    lines += static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+    input += text;
   }
+  // "error: line L:C: ...", with the file's name when there are several.
+  const auto report = [&](sqlos::SourcePos pos, const std::string& message) {
+    std::size_t k = paths.size() - 1;
+    while (k > 0 && pos.line <= first_lines[k]) --k;
+    pos.line -= first_lines[k];
+    std::cerr << "error: " << (paths.size() > 1 ? paths[k] + ": " : "")
+              << sqlos::format_issue({pos, message}) << "\n";
+  };
 
   if (emit_path.empty()) {
     const sqlos::ValidationResult result = sqlos::validate_source(input);
     for (const sqlos::Issue& issue : result.issues) {
-      std::cerr << "error: " << sqlos::format_issue(issue) << "\n";
+      report(issue.pos, issue.message);
     }
     if (!result.ok()) {
       std::cerr << result.issues.size() << " error(s)\n";
@@ -105,7 +116,12 @@ int main(int argc, char** argv) {
   try {
     statements = sql::Parser(input).parse_all();
   } catch (const sql::ParseError& error) {
-    std::cerr << "error: " << error.what() << "\n1 error(s)\n";
+    // what() starts with "line L:C: ", which report() says itself.
+    const std::string what = error.what();
+    const std::size_t split = what.find(": ");
+    report({error.line(), error.column()},
+           split == std::string::npos ? what : what.substr(split + 2));
+    std::cerr << "1 error(s)\n";
     return 1;
   }
   const std::vector<sqlos::SourcePos> positions =
@@ -113,7 +129,7 @@ int main(int argc, char** argv) {
 
   const sqlos::ValidationResult validated = sqlos::validate(statements, positions);
   for (const sqlos::Issue& issue : validated.issues) {
-    std::cerr << "error: " << sqlos::format_issue(issue) << "\n";
+    report(issue.pos, issue.message);
   }
   if (!validated.ok()) {
     std::cerr << validated.issues.size() << " error(s)\n";
@@ -122,8 +138,7 @@ int main(int argc, char** argv) {
 
   const sqlos::CodegenResult generated = sqlos::generate(statements, positions);
   for (const sqlos::CodegenError& error : generated.errors) {
-    std::cerr << "error: "
-              << sqlos::format_issue({error.pos, error.message}) << "\n";
+    report(error.pos, error.message);
   }
   if (!generated.ok()) {
     std::cerr << generated.errors.size() << " error(s)\n";
