@@ -1,5 +1,5 @@
-# The programs processes.sql runs, in ring 3. tables.py assembles them and
-# puts their bytes into processes.sql, as rows of `code`.
+# The programs, for ring 3. tables.py assembles them and puts their bytes into
+# kernel.sql, as rows of `code`.
 #
 # Each is mapped, read-only, at 0x400000, with a page of stack below 0x402000.
 # A system call is `int $0x80` with its number in rax and its argument in rdi;
@@ -10,6 +10,7 @@
 .set SYS_GETPID, 3
 .set SYS_SLEEP,  4      # rdi hundredths of a second
 .set SYS_FORK,   5      # 0 in the child, the child's pid in the parent
+.set SYS_STEP,   6      # shell.sql: the next step of what was typed
 
 .macro syscall_ number
     mov $\number, %eax
@@ -97,4 +98,10 @@
 # What it says. It gets as many as there are lines, and no further.
 .section BOMB, "ax"
 1:  syscall_ SYS_FORK
+    jmp 1b
+
+# A trigger has no loops. So what takes many steps is a process that asks for
+# the next one until there is none, and then stands still until there is.
+.section SHELL, "ax"
+1:  syscall_ SYS_STEP
     jmp 1b

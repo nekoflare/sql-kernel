@@ -164,7 +164,8 @@ override CPPFLAGS_C := \
 override CPPFLAGS_CXX := \
     $(CPPFLAGS_C) \
     -isystem freestanding-cxx-hdrs/$(ARCH)/include \
-    -I ../../sql-os/include
+    -I ../../sql-os/include \
+    -DSQLOS_ARENA_BYTES=0x100000
 
 ifeq ($(ARCH),x86_64)
     # Internal nasm flags that should not be changed by the user.
@@ -519,16 +520,24 @@ override SQLOS_ROOT := ../../sql-os
 override SQLOS_BIN := $(SQLOS_ROOT)/build/sqlos
 override SQLOS_DEPS := $(wildcard $(SQLOS_ROOT)/src/*.cpp $(SQLOS_ROOT)/include/sqlos/*.hpp $(SQLOS_ROOT)/include/sqlos/runtime/*.hpp)
 
-# Which of src/sql/*.sql is the kernel: `make SQL=processes`.
+# Which kernel to build: `make SQL=shell`. Each is some of src/sql/*.sql, one
+# after the other.
 SQL := program
+override SQL_program := program.sql
+override SQL_processes := kernel.sql font.sql list.sql switch.sql
+override SQL_shell := kernel.sql font.sql shell.sql switch.sql
+override SQL_FILES := $(addprefix src/sql/,$(SQL_$(SQL)))
+ifeq ($(strip $(SQL_FILES)),)
+    $(error SQL is program, processes or shell)
+endif
 
 # Remembers the choice, so that another one regenerates the program.
 .PHONY: sql-choice
 src/sql/.choice: sql-choice
 	@echo '$(SQL)' | cmp -s - $@ || echo '$(SQL)' > $@
 
-src/sql/program.cpp: src/sql/$(SQL).sql src/sql/.choice $(SQLOS_BIN) $(SQLOS_DEPS)
-	$(SQLOS_BIN) --emit $@ $<
+src/sql/program.cpp: $(SQL_FILES) src/sql/.choice $(SQLOS_BIN) $(SQLOS_DEPS)
+	$(SQLOS_BIN) --emit $@ $(SQL_FILES)
 
 $(SQLOS_BIN): $(SQLOS_DEPS) $(SQLOS_ROOT)/CMakeLists.txt
 	cmake -S $(SQLOS_ROOT) -B $(SQLOS_ROOT)/build

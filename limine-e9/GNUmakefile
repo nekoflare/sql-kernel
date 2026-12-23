@@ -77,6 +77,20 @@ all: $(IMAGE_NAME).iso
 .PHONY: all-hdd
 all-hdd: $(IMAGE_NAME).hdd
 
+# The distribution: the shell kernel, and nothing else.
+.PHONY: distro
+distro:
+	$(MAKE) SQL=shell $(IMAGE_NAME).iso
+	cp $(IMAGE_NAME).iso sql-os.iso
+
+.PHONY: run-distro
+run-distro: distro
+	qemu-system-$(ARCH) \
+		$(QEMU_MACHINE_FLAGS) \
+		-cdrom sql-os.iso \
+		-boot d \
+		$(QEMUFLAGS)
+
 .PHONY: run
 run: edk2-ovmf-bins $(IMAGE_NAME).iso
 	qemu-system-$(ARCH) \

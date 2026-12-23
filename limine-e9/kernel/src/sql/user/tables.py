@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerates the `code` and `glyph` rows of ../processes.sql.
+"""Regenerates the rows of `code` (../kernel.sql) and `glyph` (../font.sql).
 
 code:  user/programs.S, assembled, 8 bytes a row.
 glyph: the 5x7 font below, in cells of 6x8: bit (y * 6 + x) is the pixel.
@@ -7,7 +7,6 @@ glyph: the 5x7 font below, in cells of 6x8: bit (y * 6 + x) is the pixel.
 import pathlib, re, subprocess, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
-SQL = HERE.parent / "processes.sql"
 
 FONT = """
 A 0E11111F111111 B 1E11111E11111E C 0E11101010110E D 1E11111111111E
@@ -21,6 +20,19 @@ Y 1111110A040404 Z 1F01020408101F 0 0E11131519110E 1 040C040404040E
 6 0608101E11110E 7 1F010204080808 8 0E11110E11110E 9 0E11110F01020C
 - 0000001F000000 . 00000000000C0C : 000C0C000C0C00 / 00010204081000
 % 18190204081303 = 00001F001F0000 ! 04040404040004
+a 00000E010F110F b 1010161911111E c 00000E1010110E d 01010D1311110F
+e 00000E111F100E f 0609081C080808 g 00000F110F010E h 10101619111111
+i 04000C0404040E j 0200060202120C k 10101214181412 l 0C04040404040E
+m 00001A15151111 n 00001619111111 o 00000E1111110E p 00001E111E1010
+q 00000D130F0101 r 00001619101010 s 00000E100E011E t 08081C08080906
+u 0000111111130D v 00001111110A04 w 0000111115150A x 0000110A040A11
+y 000011110F010E z 00001F0204081F " 0A0A0A00000000 # 0A0A1F0A1F0A0A
+$ 040F140E051E04 & 0C12140815120D ' 0C040800000000 ( 02040808080402
+) 08040202020408 * 0004150E150400 + 0004041F040400 , 000000000C0408
+; 000C0C000C0408 < 02040810080402 > 08040201020408 ? 0E110102040004
+@ 0E11010D15150E [ 0E08080808080E \\ 00100804020100 ] 0E02020202020E
+^ 040A1100000000 _ 0000000000001F ` 08040200000000 { 02040408040402
+| 04040404040404 } 08040402040408 ~ 00000815020000
 """
 
 
@@ -34,7 +46,8 @@ def glyphs():
                 if line >> (4 - x) & 1:
                     bits |= 1 << (y * 6 + x)
         rows.append((ord(char), bits))
-    return [f"('{chr(c)}', {c}, {bits})" for c, bits in rows]
+    assert sorted(c for c, _ in rows) == list(range(32, 127))
+    return ["('" + chr(c).replace("'", "''") + f"', {c}, {bits})" for c, bits in rows]
 
 
 def code():
@@ -67,12 +80,12 @@ def block(name, head, rows):
     return f"-- <{name}>\n{body}\n-- </{name}>"
 
 
-text = SQL.read_text()
-for name, head, rows in [
-    ("code", "INSERT INTO code (program, i, word) VALUES", code()),
-    ("glyph", "INSERT INTO glyph (ch, code, bits) VALUES", glyphs()),
+for file, name, head, rows in [
+    ("kernel.sql", "code", "INSERT INTO code (program, i, word) VALUES", code()),
+    ("font.sql", "glyph", "INSERT INTO glyph (ch, code, bits) VALUES", glyphs()),
 ]:
+    path = HERE.parent / file
     text, n = re.subn(rf"-- <{name}>.*?-- </{name}>",
-                      lambda _: block(name, head, rows), text, flags=re.S)
+                      lambda _: block(name, head, rows), path.read_text(), flags=re.S)
     assert n == 1, name
-SQL.write_text(text)
+    path.write_text(text)
